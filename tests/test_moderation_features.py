@@ -139,7 +139,7 @@ async def test_timeout_acceptance_clears_only_original_timeout(make_cog):
 
 
 def staff(user_id, admin=False):
-    return SimpleNamespace(id=user_id, display_name=f'Staff {user_id}', mention=f'<@{user_id}>', bot=False, guild_permissions=discord.Permissions(manage_messages=True, administrator=admin))
+    return SimpleNamespace(id=user_id, display_name=f'Staff {user_id}', mention=f'<@{user_id}>', bot=False, roles=[SimpleNamespace(id=100)], guild_permissions=discord.Permissions(administrator=admin))
 
 
 async def claimed_ticket(make_cog):
@@ -152,6 +152,8 @@ async def claimed_ticket(make_cog):
     g.get_member.side_effect = members.get
     channel = SimpleNamespace(id=10, name='ticket', guild=g, permissions_for=lambda member: discord.Permissions.all(), send=AsyncMock(), overwrites_for=lambda member: discord.PermissionOverwrite(), set_permissions=AsyncMock())
     cog.bot.get_channel.return_value = channel
+    await cog.config.guild(g).departments.set({"general": {"role_id": 100}})
+    await cog.config.channel(channel).department.set("general")
     await cog.config.channel(channel).owner_ids.set([42])
     await cog.claim_ticket(channel, members[1], True)
     return cog, channel, members
@@ -380,8 +382,8 @@ async def test_service_rejects_class_three_decisions(make_cog, accepted):
 @pytest.mark.asyncio
 async def test_regular_member_cannot_be_invited_to_staff_ticket(make_cog):
     cog, channel, members = await claimed_ticket(make_cog)
-    members[2].guild_permissions = discord.Permissions.none()
-    with pytest.raises(ValueError, match='Manage Messages'):
+    members[2].roles = []
+    with pytest.raises(ValueError, match='department role'):
         await cog.invite_assignee(channel, members[1], members[2])
     members[2].send.assert_not_awaited()
     assert await cog.config.channel(channel).assignee_invites() == {}
@@ -391,7 +393,7 @@ async def test_regular_member_cannot_be_invited_to_staff_ticket(make_cog):
 async def test_staff_permission_is_rechecked_when_accepting_invitation(make_cog):
     cog, channel, members = await claimed_ticket(make_cog)
     await cog.invite_assignee(channel, members[1], members[2])
-    members[2].guild_permissions = discord.Permissions.none()
+    members[2].roles = []
     with pytest.raises(ValueError, match='staff permissions'):
         await cog.accept_assignee_invite(channel, 2)
     channel.set_permissions.assert_not_awaited()
@@ -399,10 +401,9 @@ async def test_staff_permission_is_rechecked_when_accepting_invitation(make_cog)
 
 
 @pytest.mark.asyncio
-async def test_bot_owner_can_join_as_co_assignee_without_manage_messages(make_cog):
+async def test_department_staff_can_join_as_co_assignee_without_manage_messages(make_cog):
     cog, channel, members = await claimed_ticket(make_cog)
     members[2].guild_permissions = discord.Permissions.none()
-    cog.bot.is_owner = AsyncMock(side_effect=lambda member: member.id == 2)
     await cog.invite_assignee(channel, members[1], members[2])
     await cog.accept_assignee_invite(channel, 2)
     assert 2 in await cog.config.channel(channel).co_assignees()

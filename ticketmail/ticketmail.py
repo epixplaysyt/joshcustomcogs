@@ -76,8 +76,12 @@ class Modmail(ClaimsMixin, commands.Cog):
         if not interaction.guild or (staff_guild_id and interaction.guild.id != staff_guild_id):
             await interaction.response.send_message("Use this command in the staff server.", ephemeral=True)
             return False
-        assigned_access = allow_assigned and await self.can_reply_to_ticket(interaction.channel, interaction.user)
-        if not assigned_access and not interaction.permissions.manage_messages and not await self.bot.is_owner(interaction.user):
+        if allow_assigned:
+            if not await self.is_department_staff(interaction.channel, interaction.user):
+                await interaction.response.send_message("The ticket department role or Administrator permission is required.", ephemeral=True)
+                return False
+            return True
+        if not interaction.permissions.manage_messages and not await self.bot.is_owner(interaction.user):
             await interaction.response.send_message("Manage Messages permission is required.", ephemeral=True)
             return False
         return True
@@ -1292,7 +1296,6 @@ class Modmail(ClaimsMixin, commands.Cog):
 
     @ticket_group.command(name="reply", description="Send a reply message to the ticket user(s).")
     @app_commands.describe(message="The message to send to the user(s).", anonymous="Send anonymously as Support Team?")
-    @app_commands.default_permissions(manage_messages=True)
     async def ticket_reply_cmd(self, interaction: discord.Interaction, message: str, anonymous: bool = False):
         if not await self._check_staff_interaction(interaction, allow_assigned=True):
             return
@@ -1321,7 +1324,6 @@ class Modmail(ClaimsMixin, commands.Cog):
 
     @ticket_group.command(name="replyto", description="Send a message to only one specific user in a group ticket.")
     @app_commands.describe(user_id="The User ID or mention of the user to send the message to.", message="The message content.")
-    @app_commands.default_permissions(manage_messages=True)
     async def ticket_replyto_cmd(self, interaction: discord.Interaction, user_id: str, message: str):
         if not await self._check_staff_interaction(interaction, allow_assigned=True):
             return
@@ -1374,7 +1376,7 @@ class Modmail(ClaimsMixin, commands.Cog):
     @ticket_group.command(name="claim", description="Claim this ticket and optionally restrict replies to assigned staff.")
     @app_commands.describe(restrict="Only the claimant and co-assignees may reply to the ticket users.")
     async def ticket_claim(self, interaction: discord.Interaction, restrict: bool = False):
-        if not await self._check_staff_interaction(interaction):
+        if not await self._check_staff_interaction(interaction, allow_assigned=True):
             return
         await interaction.response.defer()
         try:

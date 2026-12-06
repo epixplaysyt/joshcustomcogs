@@ -39,6 +39,22 @@ class ClaimsMixin:
                 if invite["expires"] > time.time():
                     self.bot.add_view(AssigneeInviteView(self, int(channel_id), int(user_id)), message_id=invite["message_id"])
 
+    async def is_department_staff(self, channel, user, data=None):
+        staff_guild_id = await self.config.default_guild_id()
+        if staff_guild_id and channel.guild.id != staff_guild_id:
+            return False
+        member = channel.guild.get_member(user.id)
+        if not member or member.bot:
+            return False
+        if member.guild_permissions.administrator:
+            return True
+        if data is None:
+            data = await self.config.channel(channel).all()
+        departments = await self.config.guild(channel.guild).departments()
+        department = departments.get(data.get("department"), {})
+        role_id = department.get("role_id")
+        return bool(role_id and role_id != channel.guild.id and any(role.id == role_id for role in member.roles))
+
     async def can_reply_to_ticket(self, channel, user):
         member = channel.guild.get_member(user.id)
         if not member:
@@ -47,10 +63,12 @@ class ClaimsMixin:
         if not permissions.view_channel or not permissions.send_messages:
             return False
         data = await self.config.channel(channel).all()
+        if not await self.is_department_staff(channel, member, data):
+            return False
         assigned = user.id == data.get("claimed_by") or user.id in data.get("co_assignees", [])
         if data.get("restricted_reply") and data.get("claimed_by"):
             return assigned
-        return assigned or member.guild_permissions.manage_messages or await self.bot.is_owner(user)
+        return True
 
     async def claim_ticket(self, channel, user, restrict):
         async with self._claim_lock:
@@ -71,8 +89,8 @@ class ClaimsMixin:
                 raise ValueError("Only the claimant can invite co-assignees.")
             if member.guild.id != channel.guild.id or member.bot:
                 raise ValueError("Choose a staff-server member who is not a bot.")
-            if not member.guild_permissions.manage_messages and not await self.bot.is_owner(member):
-                raise ValueError("Co-assignees must have Manage Messages permission or be a bot owner.")
+            if not await self.is_department_staff(channel, member, data):
+                raise ValueError("Co-assignees must have the ticket department role or Administrator permission.")
             if member.id == claimant.id or member.id in data.get("co_assignees", []):
                 raise ValueError("That member is already assigned.")
             view = AssigneeInviteView(self, channel.id, member.id)
@@ -95,7 +113,7 @@ class ClaimsMixin:
             member = channel.guild.get_member(user_id)
             if not member or member.bot:
                 raise ValueError("You are no longer a member of the staff server.")
-            if not member.guild_permissions.manage_messages and not await self.bot.is_owner(member):
+            if not await self.is_department_staff(channel, member, data):
                 raise ValueError("You no longer have staff permissions to join this ticket.")
             previous = channel.overwrites_for(member)
             allow, deny = previous.pair()
