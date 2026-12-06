@@ -105,7 +105,7 @@ async def test_anonymous_ticket_reply_has_no_staff_profile_link(make_cog):
     user = SimpleNamespace(send=AsyncMock())
     cog.bot.get_user.return_value = user
     author = SimpleNamespace(id=56, display_name='Moderator', display_avatar=SimpleNamespace(url='https://example.com/avatar.png'))
-    g.get_member.return_value = SimpleNamespace(id=56, display_name='Moderator', top_role=SimpleNamespace(name='Staff'), guild_permissions=discord.Permissions(manage_messages=True))
+    g.get_member.return_value = SimpleNamespace(id=56, bot=False, display_name='Moderator', top_role=SimpleNamespace(name='Staff'), guild_permissions=discord.Permissions(administrator=True))
     await cog._execute_staff_reply_action(channel, author, 'test', True, [])
     embed = user.send.call_args.kwargs['embed']
     assert embed.author.name == 'Support Team'
