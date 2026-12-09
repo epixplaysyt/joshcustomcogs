@@ -4,5 +4,5 @@
     "short": "Role-based moderation, evidence logs and DM appeals.",
     "requirements": ["aiohttp", "Pillow"],
     "min_bot_version": "3.5.24",
-    "end_user_data_statement": "Stores per-server settings, warning and punishment records, moderator and user IDs, appeal answers, request records, and case-to-log message references. Evidence and moderation logs are posted in configured Discord channels."
+    "end_user_data_statement": "Stores per-server settings, warning and punishment records, moderator and user IDs, appeal answers, request records, and case-to-log message references, displayed log details, and the most recent editor and time. Evidence and moderation logs are posted in configured Discord channels."
 }
