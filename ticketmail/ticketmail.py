@@ -1,5 +1,6 @@
 import discord
 from redbot.core import commands, Config
+from redbot.core.utils.chat_formatting import humanize_timedelta
 from discord import app_commands
 from discord.ext import tasks
 import io
@@ -10,6 +11,15 @@ from .relay import RelayMixin, NO_MENTIONS, add_reply_context, reply_message_id,
 from .transcripts import render_transcript, TranscriptAttachmentError
 
 from .views import EmbedBuilderView, TicketConfirmationView, ReplyConfirmationView, UserCloseConfirmationView
+
+def format_response_average(total_seconds, count):
+    if not count:
+        return "No responses measured yet"
+    seconds = total_seconds / count
+    if seconds < 1:
+        return "<1 second"
+    return humanize_timedelta(seconds=round(seconds))
+
 
 class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
     def __init__(self, bot):
@@ -28,7 +38,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             ticket_counter=1000,
             departments={"general": {"role_id": None, "emoji": None, "embed": {}}},
             support_hours={"start": None, "end": None},
-            response_stats={},
+            response_metrics={"departments": {}, "tickets": {}},
             busy_mode=False,
             auto_responders={},
             snippets={},
@@ -46,8 +56,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             owner_ids=[],
             claimed_by=None, 
             ticket_id=None,
-            department=None,
-            waiting_since=None
+            department=None
         )
         
         self.custom_statuses = [
@@ -152,24 +161,26 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             for uid in target_ids:
                 await self.config.user_from_id(uid).active_channel_id.set(new_channel.id)
             await self._move_ticket_relays(channel.id, new_channel.id, copied_messages)
+            await self._move_response_waits(old_guild, channel.id, new_guild, new_channel.id)
             await channel.delete(reason="Ticket transferred to new staff server")
             await self.config.channel(channel).clear()
 
-    def is_in_hours(self, start_str, end_str):
+    def is_in_hours(self, start_str, end_str, *, at=None):
         if not start_str or not end_str:
             return True
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = at or discord.utils.utcnow()
         try:
             start_time = datetime.datetime.strptime(start_str, "%H:%M").time()
             end_time = datetime.datetime.strptime(end_str, "%H:%M").time()
         except ValueError:
             return True
             
-        current_time = now.time()
-        if start_time <= end_time:
-            return start_time <= current_time <= end_time
-        else:
-            return current_time >= start_time or current_time <= end_time
+        current_time = now.astimezone(datetime.timezone.utc).time()
+        if start_time == end_time:
+            return True
+        if start_time < end_time:
+            return start_time <= current_time < end_time
+        return current_time >= start_time or current_time < end_time
 
     def get_next_open_timestamp(self, start_str):
         if not start_str:
@@ -185,22 +196,56 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             next_open += datetime.timedelta(days=1)
         return int(next_open.timestamp())
 
-    async def update_average(self, guild, department, wait_time_seconds, was_in_hours):
-        if not department:
-            return
-        async with self.config.guild(guild).response_stats() as stats:
-            if department not in stats:
-                stats[department] = {'in_avg': 0.0, 'in_count': 0, 'out_avg': 0.0, 'out_count': 0}
-            
-            prefix = 'in' if was_in_hours else 'out'
-            current_avg = stats[department][f'{prefix}_avg']
-            current_count = stats[department][f'{prefix}_count']
-            
-            new_count = current_count + 1
-            new_avg = ((current_avg * current_count) + wait_time_seconds) / new_count
-            
-            stats[department][f'{prefix}_avg'] = new_avg
-            stats[department][f'{prefix}_count'] = new_count
+    async def _start_response_wait(self, channel, user_id, received_at):
+        settings = self.config.guild(channel.guild)
+        hours = await settings.support_hours()
+        since = received_at.timestamp()
+        bucket = "in" if self.is_in_hours(hours.get("start"), hours.get("end"), at=received_at) else "out"
+        async with settings.response_metrics() as metrics:
+            participants = metrics["tickets"].setdefault(str(channel.id), {})
+            participant = participants.setdefault(str(user_id), {})
+            if since <= participant.get("answered_at", -1):
+                return
+            previous = participant.get("since")
+            if previous is None or since < previous:
+                participant.update(since=since, bucket=bucket)
+
+    async def _record_response_deliveries(self, channel, deliveries):
+        settings = self.config.guild(channel.guild)
+        department = await self.config.channel(channel).department() or "general"
+        async with settings.response_metrics() as metrics:
+            participants = metrics["tickets"].setdefault(str(channel.id), {})
+            for uid, message in deliveries.items():
+                participant = participants.setdefault(uid, {})
+                delivered_at = discord.utils.snowflake_time(message.id).timestamp()
+                participant["answered_at"] = max(delivered_at, participant.get("answered_at", -1))
+                since = participant.get("since")
+                if since is None or delivered_at < since:
+                    continue
+                totals = metrics["departments"].setdefault(department, {})
+                bucket = totals.setdefault(participant.pop("bucket"), {"seconds": 0.0, "count": 0})
+                bucket["seconds"] += delivered_at - since
+                bucket["count"] += 1
+                del participant["since"]
+
+    async def _clear_response_waits(self, guild, channel_id, *, user_id=None):
+        async with self.config.guild(guild).response_metrics() as metrics:
+            key = str(channel_id)
+            if user_id is None:
+                metrics["tickets"].pop(key, None)
+            else:
+                participants = metrics["tickets"].get(key, {})
+                participants.pop(str(user_id), None)
+                if not participants:
+                    metrics["tickets"].pop(key, None)
+
+    async def _move_response_waits(self, old_guild, old_channel, new_guild, new_channel):
+        previous = await self.config.guild(old_guild).response_metrics()
+        participants = previous["tickets"].get(str(old_channel))
+        if participants:
+            async with self.config.guild(new_guild).response_metrics() as metrics:
+                metrics["tickets"][str(new_channel)] = participants
+            await self._clear_response_waits(old_guild, old_channel)
 
     @tasks.loop(seconds=30)
     async def presence_loop(self):
@@ -291,6 +336,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     if len(target_ids) > 1:
                         target_ids.remove(member.id)
                         await self.config.channel(channel).owner_ids.set(target_ids)
+                        await self._clear_response_waits(guild, channel.id, user_id=member.id)
                         await self.config.user(member).active_channel_id.set(None)
                         
                         embed = discord.Embed(
@@ -345,7 +391,6 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         await self.config.channel(channel).owner_ids.set(owner_ids)
         await self.config.channel(channel).ticket_id.set(ticket_id)
         await self.config.channel(channel).department.set(department)
-        await self.config.channel(channel).waiting_since.set(now.timestamp())
 
         embed = discord.Embed(
             title=f"🎫 Group Ticket Created - {ticket_id}",
@@ -374,7 +419,10 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
         return channel
 
-    async def _create_ticket(self, guild: discord.Guild, user: discord.User, department: str = "general", initial_message_content: str = ""):
+    async def _create_ticket(
+        self, guild: discord.Guild, user: discord.User, department: str = "general",
+        initial_message_content: str = "", *, initial_message_created_at=None,
+    ):
         departments = await self.config.guild(guild).departments()
         if not isinstance(departments, dict) or department not in departments:
             department = "general"
@@ -413,22 +461,19 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         await self.config.channel(channel).owner_ids.set([user.id])
         await self.config.channel(channel).ticket_id.set(ticket_id)
         await self.config.channel(channel).department.set(department)
-        await self.config.channel(channel).waiting_since.set(now.timestamp())
+
+        if initial_message_created_at is not None:
+            await self._start_response_wait(channel, user.id, initial_message_created_at)
 
         hours = await self.config.guild(guild).support_hours()
-        in_hours = self.is_in_hours(hours.get('start'), hours.get('end'))
-        stats = await self.config.guild(guild).response_stats()
+        in_hours = self.is_in_hours(hours.get('start'), hours.get('end'), at=initial_message_created_at or now)
+        metrics = await self.config.guild(guild).response_metrics()
         busy_mode = await self.config.guild(guild).busy_mode()
         auto_responders = await self.config.guild(guild).auto_responders()
         
-        dept_stats = stats.get(department, {})
-        time_prefix = 'in' if in_hours else 'out'
-        avg_wait = dept_stats.get(f'{time_prefix}_avg', 0)
-        
-        if avg_wait == 0:
-            avg_str = "Calculating statistics..."
-        else:
-            avg_str = f"~{int(avg_wait // 60)}m {int(avg_wait % 60)}s"
+        dept_stats = metrics["departments"].get(department, {})
+        estimate = dept_stats.get("in" if in_hours else "out", {})
+        avg_str = format_response_average(estimate.get("seconds", 0), estimate.get("count", 0))
 
         created_at = f"<t:{int(user.created_at.timestamp())}:R>"
         
@@ -540,6 +585,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             if len(target_ids) > 1:
                 target_ids.remove(user.id)
                 await self.config.channel(channel).owner_ids.set(target_ids)
+                await self._clear_response_waits(channel.guild, channel.id, user_id=user.id)
                 await self.config.user(user).active_channel_id.set(None)
                 
                 embed = discord.Embed(
@@ -693,6 +739,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
         await channel.delete(reason=f"Modmail closure by {closer_display}")
         await self._clear_ticket_relays(channel.id)
+        await self._clear_response_waits(channel.guild, channel.id)
         for uid in target_ids:
             user = self.bot.get_user(uid)
             if user and not silent:
@@ -740,16 +787,6 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         staff_name = member.display_name if member else author.display_name
         
         embed_desc = content if content else None
-
-        waiting_since = await self.config.channel(channel).waiting_since()
-        if waiting_since:
-            wait_time = now.timestamp() - waiting_since
-            dept = await self.config.channel(channel).department()
-            hours = await self.config.guild(channel.guild).support_hours()
-            was_in_hours = self.is_in_hours(hours.get('start'), hours.get('end'))
-            
-            await self.update_average(channel.guild, dept, wait_time, was_in_hours)
-            await self.config.channel(channel).waiting_since.set(None)
 
         ticket_id = await self.config.channel(channel).ticket_id() or "UNKNOWN"
         role_name = member.top_role.name if member else "Staff"
@@ -816,11 +853,13 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                         reference = reply_reference(*endpoint)
                         add_reply_context(user_embed, previous_dm)
                 delivered = await user.send(embed=user_embed, files=get_files(), reference=reference, allowed_mentions=NO_MENTIONS)
-                deliveries[str(uid)] = [delivered.channel.id, delivered.id]
+                deliveries[str(uid)] = delivered
             except discord.HTTPException:
                 failed.append(uid)
         if deliveries:
-            await self._save_relay(channel.id, staff_message.id, deliveries)
+            endpoints = {uid: [message.channel.id, message.id] for uid, message in deliveries.items()}
+            await self._save_relay(channel.id, staff_message.id, endpoints)
+            await self._record_response_deliveries(channel, deliveries)
         if failed:
             recipients_text = ", ".join(f"<@{uid}>" for uid in failed)
             await channel.send(f"Could not deliver this reply to {recipients_text}.", allowed_mentions=NO_MENTIONS)
@@ -953,10 +992,6 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     view.message = msg
                     return
 
-                waiting = await self.config.channel(channel).waiting_since()
-                if not waiting:
-                    await self.config.channel(channel).waiting_since.set(now.timestamp())
-
                 async with self.config.guild(guild).scheduled_closes() as sc:
                     if str(channel.id) in sc:
                         del sc[str(channel.id)]
@@ -1017,7 +1052,10 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 if len(departments) == 1:
                     dept_name = list(departments.keys())[0]
                     try:
-                        channel = await self._create_ticket(guild, message.author, dept_name, message.content)
+                        channel = await self._create_ticket(
+                            guild, message.author, dept_name, message.content,
+                            initial_message_created_at=message.created_at,
+                        )
                         if channel:
                             role_name = member.top_role.name if member else "User"
                             await self._relay_user_message(channel, message, role_name, now)
@@ -1421,7 +1459,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 await interaction.channel.set_permissions(new_role, read_messages=True, send_messages=True)
 
         ticket_id = await self.config.channel(interaction.channel).ticket_id() or "UNKNOWN"
-        await self.config.channel(interaction.channel).department.set(department)
+        async with self._relay_lock:
+            await self.config.channel(interaction.channel).department.set(department)
         
         success_embed = discord.Embed(
             description=f"✅ Ticket moved to the **{department.title()}** department.",
@@ -1450,6 +1489,58 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
                     except discord.Forbidden:
                         pass
+
+    @ticket_group.command(name="responsetimes", description="Show average staff response times by department.")
+    @app_commands.describe(department="Show one department, or leave blank for all departments.")
+    async def ticket_response_times(self, interaction: discord.Interaction, department: str = None):
+        guild = interaction.guild
+        staff_guild_id = await self.config.default_guild_id()
+        if guild is None or (staff_guild_id and guild.id != staff_guild_id):
+            return await interaction.response.send_message("Use this command in the staff server.", ephemeral=True)
+
+        settings = self.config.guild(guild)
+        departments = await settings.departments()
+        staff_roles = {data.get("role_id") for data in departments.values() if isinstance(data, dict)}
+        if not interaction.user.guild_permissions.administrator and not any(
+            role.id != guild.id and role.id in staff_roles for role in interaction.user.roles
+        ):
+            return await interaction.response.send_message("A department staff role or Administrator is required.", ephemeral=True)
+
+        names = sorted(departments, key=str.casefold)
+        if department is not None:
+            selected = department.strip().lower()
+            if selected not in departments:
+                return await interaction.response.send_message("That department is not configured.", ephemeral=True)
+            names = [selected]
+        if not names:
+            return await interaction.response.send_message("There are no configured departments.", ephemeral=True)
+
+        metrics = (await settings.response_metrics())["departments"]
+        for offset in range(0, len(names), 10):
+            embed = discord.Embed(
+                title="Department response times",
+                description="Elapsed time from an unanswered DM to a delivered staff reply. Support hours are based on when the DM arrived (UTC).",
+                color=discord.Color.blurple(),
+            )
+            for name in names[offset:offset + 10]:
+                data = metrics.get(name, {})
+                buckets = [data.get(key, {}) for key in ("in", "out")]
+                in_hours, out_of_hours = [
+                    (bucket.get("seconds", 0), bucket.get("count", 0)) for bucket in buckets
+                ]
+                total_seconds = in_hours[0] + out_of_hours[0]
+                total_count = in_hours[1] + out_of_hours[1]
+                embed.add_field(
+                    name=name.title()[:256],
+                    value=(
+                        f"**Overall:** {format_response_average(total_seconds, total_count)} ({total_count} measured)\n"
+                        f"**In hours:** {format_response_average(*in_hours)} ({in_hours[1]} measured)\n"
+                        f"**Out of hours:** {format_response_average(*out_of_hours)} ({out_of_hours[1]} measured)"
+                    ),
+                    inline=False,
+                )
+            send = interaction.response.send_message if offset == 0 else interaction.followup.send
+            await send(embed=embed, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
     @ticket_group.command(name="close", description="Close this ticket and save the transcript logs.")
     @app_commands.describe(
