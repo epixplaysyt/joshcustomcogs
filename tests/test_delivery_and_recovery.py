@@ -65,9 +65,9 @@ async def test_ticket_migration_copies_more_than_fifty_messages(make_cog):
     async def history(**kwargs):
         assert kwargs['limit'] is None
         for index in range(150):
-            yield SimpleNamespace(author=cog.bot.user, content=str(index), embeds=[], attachments=[])
+            yield SimpleNamespace(id=index + 100, author=cog.bot.user, content=str(index), embeds=[], attachments=[])
     source = SimpleNamespace(id=10, name='ticket', history=history, delete=AsyncMock())
-    destination = SimpleNamespace(id=11, send=AsyncMock(), delete=AsyncMock())
+    destination = SimpleNamespace(id=11, send=AsyncMock(side_effect=[SimpleNamespace(id=i + 1000) for i in range(151)]), delete=AsyncMock())
     old.text_channels = [source]
     new.create_text_channel = AsyncMock(return_value=destination)
     await cog.config.channel(source).owner_ids.set([42])
@@ -100,9 +100,9 @@ async def test_ticket_migration_preserves_source_on_copy_failure(make_cog):
 async def test_anonymous_ticket_reply_has_no_staff_profile_link(make_cog):
     cog = make_cog('ticketmail.ticketmail')
     g = guild()
-    channel = SimpleNamespace(id=10, guild=g, send=AsyncMock(), permissions_for=lambda member: discord.Permissions.all())
+    channel = SimpleNamespace(id=10, guild=g, send=AsyncMock(return_value=SimpleNamespace(id=123)), permissions_for=lambda member: discord.Permissions.all())
     await cog.config.channel(channel).owner_ids.set([42])
-    user = SimpleNamespace(send=AsyncMock())
+    user = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=200, channel=SimpleNamespace(id=12))))
     cog.bot.get_user.return_value = user
     author = SimpleNamespace(id=56, display_name='Moderator', display_avatar=SimpleNamespace(url='https://example.com/avatar.png'))
     g.get_member.return_value = SimpleNamespace(id=56, bot=False, display_name='Moderator', top_role=SimpleNamespace(name='Staff'), guild_permissions=discord.Permissions(administrator=True))

@@ -6,11 +6,12 @@ import io
 import datetime
 
 from .claims import ClaimsMixin
+from .relay import RelayMixin, NO_MENTIONS, add_reply_context, reply_message_id, reply_reference
 from .transcripts import render_transcript, TranscriptAttachmentError
 
 from .views import EmbedBuilderView, TicketConfirmationView, ReplyConfirmationView, UserCloseConfirmationView
 
-class Modmail(ClaimsMixin, commands.Cog):
+class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=8472938475, force_registration=True)
@@ -56,6 +57,7 @@ class Modmail(ClaimsMixin, commands.Cog):
         ]
         self.status_index = 0
         self.init_claims()
+        self.init_relay()
         
         self.presence_loop.start()
         self.scheduled_close_loop.start()
@@ -122,6 +124,7 @@ class Modmail(ClaimsMixin, commands.Cog):
                 name=channel.name, category=category,
                 overwrites=self._ticket_overwrites(new_guild, role_id),
             )
+            copied_messages = {}
             try:
                 async for message in channel.history(limit=None, oldest_first=True):
                     files = [await attachment.to_file() for attachment in message.attachments]
@@ -134,7 +137,12 @@ class Modmail(ClaimsMixin, commands.Cog):
                         embeds = [embed]
                         content = None
                     if content or embeds or files:
-                        await new_channel.send(content=content, embeds=embeds, files=files, allowed_mentions=discord.AllowedMentions.none())
+                        reply_id = copied_messages.get(reply_message_id(message))
+                        reference = reply_reference(new_channel.id, reply_id) if reply_id else None
+                        copied = await new_channel.send(
+                            content=content, embeds=embeds, files=files, reference=reference, allowed_mentions=NO_MENTIONS
+                        )
+                        copied_messages[message.id] = copied.id
                 transcript = await self._generate_html_transcript(channel, ", ".join(map(str, target_ids)), "Server transfer", "Server transfer", ticket_id)
                 await new_channel.send(content="Original ticket transcript", file=transcript)
             except Exception:
@@ -143,6 +151,7 @@ class Modmail(ClaimsMixin, commands.Cog):
             await self.config.channel(new_channel).set(data)
             for uid in target_ids:
                 await self.config.user_from_id(uid).active_channel_id.set(new_channel.id)
+            await self._move_ticket_relays(channel.id, new_channel.id, copied_messages)
             await channel.delete(reason="Ticket transferred to new staff server")
             await self.config.channel(channel).clear()
 
@@ -193,37 +202,6 @@ class Modmail(ClaimsMixin, commands.Cog):
             stats[department][f'{prefix}_avg'] = new_avg
             stats[department][f'{prefix}_count'] = new_count
 
-    async def _get_reply_context(self, message: discord.Message):
-        if not message.reference:
-            return None, None
-        
-        ref_msg = message.reference.resolved
-        if not isinstance(ref_msg, discord.Message):
-            try:
-                ref_msg = await message.channel.fetch_message(message.reference.message_id)
-            except Exception:
-                return None, None
-        
-        if not ref_msg:
-            return None, None
-
-        author_name = ref_msg.author.name
-        if ref_msg.author.bot and ref_msg.embeds:
-            embed_obj = ref_msg.embeds[0]
-            if embed_obj.author and embed_obj.author.name:
-                author_name = embed_obj.author.name
-
-        content = ref_msg.content
-        if not content and ref_msg.embeds and ref_msg.embeds[0].description:
-            content = ref_msg.embeds[0].description
-        if not content:
-            content = "*[Attachment/Media]*"
-
-        if len(content) > 150:
-            content = content[:147] + "..."
-
-        return author_name, content
-
     @tasks.loop(seconds=30)
     async def presence_loop(self):
         default_guild_id = await self.config.default_guild_id()
@@ -267,7 +245,11 @@ class Modmail(ClaimsMixin, commands.Cog):
                     channel = guild.get_channel(channel_id)
                     if channel:
                         try:
-                            closed = await self._execute_close(channel, data["reason"], data["anon"], data["closer_id"], data.get("private", False), data.get("silent", False))
+                            closed = await self._execute_close(
+                                channel, data["reason"], data["anon"], data["closer_id"],
+                                data.get("private", False), data.get("silent", False),
+                                text_only=data.get("text_only", False),
+                            )
                             if not closed:
                                 continue
                         except discord.HTTPException:
@@ -324,106 +306,6 @@ class Modmail(ClaimsMixin, commands.Cog):
                     else:
                         await self._execute_close(channel, reason="Ticket opener left the server", anonymous=True, closer_id=self.bot.user.id)
 
-    @commands.Cog.listener()
-    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
-        if payload.user_id == self.bot.user.id:
-            return
-
-        if payload.guild_id is None:
-            active_channel_id = await self.config.user_from_id(payload.user_id).active_channel_id()
-            if active_channel_id:
-                ticket_channel = self.bot.get_channel(active_channel_id)
-                if ticket_channel:
-                    user = self.bot.get_user(payload.user_id)
-                    username = user.name if user else "User"
-                    emoji_str = str(payload.emoji)
-                    
-                    try:
-                        dm_channel = self.bot.get_channel(payload.channel_id) or await user.create_dm()
-                        reacted_msg = await dm_channel.fetch_message(payload.message_id)
-                        msg_content = reacted_msg.content or (reacted_msg.embeds[0].description if reacted_msg.embeds else "*[Media]*")
-                        if len(msg_content) > 100: msg_content = msg_content[:97] + "..."
-                    except Exception:
-                        reacted_msg = None
-                        msg_content = "Unknown message"
-                    
-                    embed = discord.Embed(
-                        description=f"Reacted with {emoji_str}",
-                        color=discord.Color.blue(),
-                        timestamp=datetime.datetime.now(datetime.timezone.utc)
-                    )
-                    embed.set_author(name=f"{username}", icon_url=user.display_avatar.url if user else None, url=f"https://discord.com/users/{payload.user_id}")
-                    embed.add_field(name="To Message", value=f"> {msg_content}", inline=False)
-                    
-                    await ticket_channel.send(embed=embed)
-                    
-                    if reacted_msg:
-                        try:
-                            await reacted_msg.reply(f"✅ Reaction `{emoji_str}` forwarded to staff.", delete_after=5)
-                        except Exception:
-                            pass
-
-        else:
-            channel = self.bot.get_channel(payload.channel_id)
-            if not channel:
-                return
-
-            try:
-                reacted_msg = await channel.fetch_message(payload.message_id)
-                if reacted_msg.embeds and reacted_msg.embeds[0].title == "📝 Internal Note":
-                    return
-                msg_content = reacted_msg.content or (reacted_msg.embeds[0].description if reacted_msg.embeds else "*[Media]*")
-                if len(msg_content) > 100: msg_content = msg_content[:97] + "..."
-            except Exception:
-                reacted_msg = None
-                msg_content = "Unknown message"
-
-            owner_ids = await self.config.channel(channel).owner_ids()
-            legacy_id = await self.config.channel(channel).owner_id()
-            target_ids = owner_ids if owner_ids else ([legacy_id] if legacy_id else [])
-            
-            if target_ids:
-                guild = self.bot.get_guild(payload.guild_id)
-                member = payload.member or (guild.get_member(payload.user_id) if guild else None)
-                if not member or member.bot:
-                    return
-                if not await self.can_reply_to_ticket(channel, member):
-                    return
-                
-                main_guild = await self._get_main_guild(channel.guild)
-                main_member = main_guild.get_member(payload.user_id)
-                role_name = main_member.top_role.name if main_member else "Staff"
-                emoji_str = str(payload.emoji)
-                now = datetime.datetime.now(datetime.timezone.utc)
-                date_time_str = now.strftime('%Y-%m-%d %I:%M %p UTC')
-                ticket_id = await self.config.channel(channel).ticket_id() or "UNKNOWN"
-
-                embed = discord.Embed(
-                    description=f"Reacted with {emoji_str}",
-                    color=discord.Color.green(),
-                    timestamp=now
-                )
-                embed.set_author(name=member.display_name if member else "Staff", icon_url=member.display_avatar.url if member else None, url=f"https://discord.com/users/{payload.user_id}")
-                embed.set_footer(text=f"Ticket ID: {ticket_id} | Role: {role_name} | {date_time_str}")
-                embed.add_field(name="To Message", value=f"> {msg_content}", inline=False)
-                
-                for uid in target_ids:
-                    user = self.bot.get_user(uid)
-                    if user:
-                        try:
-                            await user.send(embed=embed)
-                        except discord.Forbidden:
-                            pass
-
-                if reacted_msg:
-                    try:
-                        log_embed = discord.Embed(
-                            description=f"✅ Reaction `{emoji_str}` forwarded to user(s).",
-                            color=discord.Color.light_grey()
-                        )
-                        await reacted_msg.reply(embed=log_embed)
-                    except Exception:
-                        pass
 
     async def _create_group_ticket(self, guild: discord.Guild, users: list, department: str = "general"):
         departments = await self.config.guild(guild).departments()
@@ -675,10 +557,13 @@ class Modmail(ClaimsMixin, commands.Cog):
             else:
                 await self._execute_close(channel, reason="Closed by user request", anonymous=False, closer_id=user.id)
 
-    async def _generate_html_transcript(self, channel, owners_text, closer_display, reason, ticket_id):
-        return await render_transcript(self, channel, owners_text, closer_display, reason, ticket_id)
+    async def _generate_html_transcript(self, channel, owners_text, closer_display, reason, ticket_id, *, text_only=False):
+        return await render_transcript(self, channel, owners_text, closer_display, reason, ticket_id, text_only=text_only)
 
-    async def _execute_close(self, channel: discord.TextChannel, reason: str, anonymous: bool, closer_id: int, private: bool = False, silent: bool = False):
+    async def _execute_close(
+        self, channel: discord.TextChannel, reason: str, anonymous: bool, closer_id: int,
+        private: bool = False, silent: bool = False, *, text_only: bool = False,
+    ):
         owner_ids = await self.config.channel(channel).owner_ids()
         legacy_id = await self.config.channel(channel).owner_id()
         target_ids = owner_ids if owner_ids else ([legacy_id] if legacy_id else [])
@@ -710,10 +595,8 @@ class Modmail(ClaimsMixin, commands.Cog):
         except Exception:
             pass
 
-        messages = [m async for m in channel.history(limit=None, oldest_first=True)]
-        
         first_user_msg = None
-        for m in messages:
+        async for m in channel.history(limit=None, oldest_first=True):
             if not m.author.bot and m.clean_content:
                 first_user_msg = m.clean_content
                 break
@@ -746,9 +629,12 @@ class Modmail(ClaimsMixin, commands.Cog):
         closed_ts = int(closed_at.timestamp())
 
         try:
-            transcript_file = await self._generate_html_transcript(channel, owners_str, closer_display, reason, ticket_id)
+            transcript_file = await self._generate_html_transcript(
+                channel, owners_str, closer_display, reason, ticket_id, text_only=text_only
+            )
         except TranscriptAttachmentError as exc:
-            await channel.send(str(exc), allowed_mentions=discord.AllowedMentions.none())
+            hint = "" if text_only else " To close with a text-only transcript, use `/modmail close text_only:True`."
+            await channel.send(f"{exc}{hint}", allowed_mentions=NO_MENTIONS)
             return False
 
         if private:
@@ -764,8 +650,10 @@ class Modmail(ClaimsMixin, commands.Cog):
                     priv_embed.add_field(name="Duration Open", value=f"`{duration_str}`", inline=True)
                     priv_embed.add_field(name="Reason", value=reason, inline=False)
                     priv_embed.set_footer(text=f"Closed Date: {closed_at.strftime('%Y-%m-%d %I:%M %p UTC')}")
+                    if text_only:
+                        priv_embed.add_field(name="Archive", value="Text only. Attachments omitted.")
                     await closer.send(embed=priv_embed, file=transcript_file)
-                except discord.Forbidden:
+                except discord.HTTPException:
                     await channel.send("Transcript delivery failed. The ticket has been preserved.")
                     return False
             else:
@@ -792,9 +680,19 @@ class Modmail(ClaimsMixin, commands.Cog):
                 embed.add_field(name="Closed", value=f"<t:{closed_ts}:R>", inline=True)
                 embed.add_field(name="Reason", value=reason, inline=False)
                 embed.set_footer(text=f"Archive Date: {date_str}")
-                await log_channel.send(embed=embed, file=transcript_file)
+                if text_only:
+                    embed.add_field(name="Archive", value="Text only. Attachments omitted.")
+                try:
+                    await log_channel.send(embed=embed, file=transcript_file)
+                except discord.HTTPException as exc:
+                    hint = ""
+                    if not text_only and exc.code == 40005:
+                        hint = " Try `/modmail close text_only:True`."
+                    await channel.send(f"Transcript delivery failed. The ticket has been preserved.{hint}")
+                    return False
 
         await channel.delete(reason=f"Modmail closure by {closer_display}")
+        await self._clear_ticket_relays(channel.id)
         for uid in target_ids:
             user = self.bot.get_user(uid)
             if user and not silent:
@@ -816,15 +714,21 @@ class Modmail(ClaimsMixin, commands.Cog):
         await self.config.channel(channel).clear()
         return True
 
-    async def _execute_staff_reply_action(self, channel, author, content, anonymous, attachments, specific_target_id=None):
-        async with self._claim_lock:
-            return await self._send_staff_reply(channel, author, content, anonymous, attachments, specific_target_id)
+    async def _execute_staff_reply_action(
+        self, channel, author, content, anonymous, attachments, specific_target_id=None,
+        *, reply_to=None, recipients=None,
+    ):
+        async with self._claim_lock, self._relay_lock:
+            return await self._send_staff_reply(
+                channel, author, content, anonymous, attachments, specific_target_id,
+                reply_to=reply_to, recipients=recipients,
+            )
 
-    async def _send_staff_reply(self, channel: discord.TextChannel, author: discord.User, content: str, anonymous: bool, attachments: list, specific_target_id: int = None):
-        owner_ids = await self.config.channel(channel).owner_ids()
-        legacy_id = await self.config.channel(channel).owner_id()
-        target_ids = owner_ids if owner_ids else ([legacy_id] if legacy_id else [])
-        
+    async def _send_staff_reply(
+        self, channel, author, content, anonymous, attachments, specific_target_id=None,
+        *, reply_to=None, recipients=None,
+    ):
+        target_ids = await self._ticket_users(channel)
         if not target_ids:
             return False
         if not await self.can_reply_to_ticket(channel, author):
@@ -854,47 +758,75 @@ class Modmail(ClaimsMixin, commands.Cog):
         def get_files():
             return [discord.File(io.BytesIO(b), filename=fn) for b, fn in attachments]
 
-        actual_targets = [specific_target_id] if specific_target_id and specific_target_id in target_ids else target_ids
+        if specific_target_id is not None and specific_target_id not in target_ids:
+            return False
+        actual_targets = [uid for uid in target_ids if recipients is None or uid in recipients]
+        if specific_target_id is not None:
+            actual_targets = [uid for uid in actual_targets if uid == specific_target_id]
+        if not actual_targets:
+            return False
 
-        for uid in actual_targets:
-            user = self.bot.get_user(uid)
-            if user:
-                try:
-                    user_embed = discord.Embed(description=embed_desc, color=discord.Color.green(), timestamp=now)
-                    if anonymous:
-                        guild_icon = channel.guild.icon.url if channel.guild.icon else self.bot.user.display_avatar.url
-                        user_embed.set_author(name="Support Team", icon_url=guild_icon)
-                        user_embed.set_footer(text=f"Ticket ID: {ticket_id} | {date_time_str}")
-                    else:
-                        user_embed.set_author(name=staff_name, icon_url=author.display_avatar.url, url=f"https://discord.com/users/{author.id}")
-                        user_embed.set_footer(text=f"Ticket ID: {ticket_id} | Role: {role_name} | {date_time_str}")
-                    
-                    await user.send(embed=user_embed, files=get_files())
-                except discord.Forbidden:
-                    error_embed = discord.Embed(description=f"❌ Error: Could not DM <@{uid}>.", color=discord.Color.red())
-                    await channel.send(embed=error_embed)
-
+        previous = await self._staff_link(channel.id, reply_to).all() if reply_to else {}
         chan_embed = discord.Embed(description=embed_desc, color=discord.Color.dark_grey() if anonymous else discord.Color.light_embed(), timestamp=now)
-        
+
         if len(target_ids) > 1:
-            if specific_target_id and specific_target_id in target_ids:
-                t_user = self.bot.get_user(specific_target_id)
-                t_name = t_user.name if t_user else str(specific_target_id)
-                chan_embed.title = f"🔒 Sent ONLY to {t_name}"
-            else:
+            if len(actual_targets) == 1:
+                target = self.bot.get_user(actual_targets[0])
+                name = target.name if target else str(actual_targets[0])
+                chan_embed.title = f"🔒 Sent ONLY to {name}"
+            elif len(actual_targets) == len(target_ids):
                 chan_embed.title = "📢 Broadcasted to ALL users"
+            else:
+                chan_embed.title = "Reply to selected ticket participants"
 
         if anonymous:
             chan_embed.set_author(name=f"[Anonymous] {staff_name}", icon_url=author.display_avatar.url, url=f"https://discord.com/users/{author.id}")
         else:
             chan_embed.set_author(name=staff_name, icon_url=author.display_avatar.url, url=f"https://discord.com/users/{author.id}")
-            
-        chan_embed.set_footer(text=f"Ticket ID: {ticket_id} | Role: {role_name} | {date_time_str}")
-        
-        await channel.send(embed=chan_embed, files=get_files())
-        return True
 
-    async def _handle_staff_reply(self, message: discord.Message):
+        chan_embed.set_footer(text=f"Ticket ID: {ticket_id} | Role: {role_name} | {date_time_str}")
+
+        original = await self._fetch_referenced(channel, reply_to)
+        add_reply_context(chan_embed, original)
+        reference = reply_reference(channel.id, reply_to) if original else None
+        staff_message = await channel.send(embed=chan_embed, files=get_files(), reference=reference, allowed_mentions=NO_MENTIONS)
+        deliveries = {}
+        failed = []
+        for uid in actual_targets:
+            try:
+                user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+                user_embed = discord.Embed(description=embed_desc, color=discord.Color.green(), timestamp=now)
+                if anonymous:
+                    guild_icon = channel.guild.icon.url if channel.guild.icon else self.bot.user.display_avatar.url
+                    user_embed.set_author(name="Support Team", icon_url=guild_icon)
+                    user_embed.set_footer(text=f"Ticket ID: {ticket_id} | {date_time_str}")
+                else:
+                    user_embed.set_author(name=staff_name, icon_url=author.display_avatar.url, url=f"https://discord.com/users/{author.id}")
+                    user_embed.set_footer(text=f"Ticket ID: {ticket_id} | Role: {role_name} | {date_time_str}")
+
+                reference = None
+                endpoint = previous.get("dms", {}).get(str(uid))
+                if endpoint:
+                    previous_dm = None
+                    try:
+                        previous_dm = await self._relay_message(*endpoint).fetch()
+                    except discord.HTTPException:
+                        pass
+                    if previous_dm is not None:
+                        reference = reply_reference(*endpoint)
+                        add_reply_context(user_embed, previous_dm)
+                delivered = await user.send(embed=user_embed, files=get_files(), reference=reference, allowed_mentions=NO_MENTIONS)
+                deliveries[str(uid)] = [delivered.channel.id, delivered.id]
+            except discord.HTTPException:
+                failed.append(uid)
+        if deliveries:
+            await self._save_relay(channel.id, staff_message.id, deliveries)
+        if failed:
+            recipients_text = ", ".join(f"<@{uid}>" for uid in failed)
+            await channel.send(f"Could not deliver this reply to {recipients_text}.", allowed_mentions=NO_MENTIONS)
+        return bool(deliveries)
+
+    async def _handle_staff_reply(self, message: discord.Message, native_recipients=None):
         owner_ids = await self.config.channel(message.channel).owner_ids()
         legacy_id = await self.config.channel(message.channel).owner_id()
         target_ids = owner_ids if owner_ids else ([legacy_id] if legacy_id else [])
@@ -902,7 +834,7 @@ class Modmail(ClaimsMixin, commands.Cog):
         if not target_ids:
             return
         if not await self.can_reply_to_ticket(message.channel, message.author):
-            await message.channel.send("This ticket is restricted to its claimant and co-assignees.", delete_after=10)
+            await message.channel.send("You do not have permission to reply to this ticket.", delete_after=10)
             return
 
         clean_content = message.content
@@ -913,14 +845,19 @@ class Modmail(ClaimsMixin, commands.Cog):
         is_anon = False
         specific_target_id = None
 
-        if lower_content.startswith(("!replyto ", "!rt ")):
+        if native_recipients is not None:
+            target_ids = [uid for uid in target_ids if uid in native_recipients]
+            if not target_ids:
+                return
+        elif lower_content.startswith(("!replyto ", "!rt ")):
             parts = clean_content.split(maxsplit=2)
             if len(parts) >= 2:
                 target_str = parts[1].strip("<@!>")
                 try:
                     parsed_id = int(target_str)
-                    if parsed_id in target_ids:
-                        specific_target_id = parsed_id
+                    if parsed_id not in target_ids:
+                        return
+                    specific_target_id = parsed_id
                     clean_content = parts[2] if len(parts) > 2 else ""
                 except ValueError:
                     return
@@ -953,7 +890,9 @@ class Modmail(ClaimsMixin, commands.Cog):
 
         try:
             await message.delete()
-        except (discord.Forbidden, discord.NotFound):
+        except discord.NotFound:
+            return
+        except discord.Forbidden:
             pass
 
         if len(target_ids) == 1 or specific_target_id:
@@ -963,14 +902,19 @@ class Modmail(ClaimsMixin, commands.Cog):
                 content=clean_content,
                 anonymous=is_anon,
                 attachments=attachments_data,
-                specific_target_id=specific_target_id
+                specific_target_id=specific_target_id,
+                reply_to=reply_message_id(message),
+                recipients=native_recipients,
             )
             return
 
-        view = ReplyConfirmationView(self, message.author, clean_content, is_anon, attachments=attachments_data)
+        view = ReplyConfirmationView(
+            self, message.author, clean_content, is_anon, attachments=attachments_data,
+            reply_to=reply_message_id(message), recipients=native_recipients,
+        )
         embed = discord.Embed(
             title="⚠️ Confirm Broadcast Reply",
-            description=f"This ticket has **{len(target_ids)} users**. Are you sure you want to send this message to all users in the group?\n\n**Message:**\n> {clean_content or '*[Attachment Only]*'}",
+            description=f"This ticket has **{len(target_ids)} recipients**. Are you sure you want to send this message?\n\n**Message:**\n> {clean_content or '*[Attachment Only]*'}",
             color=discord.Color.orange()
         )
         conf_msg = await message.channel.send(embed=embed, view=view)
@@ -1022,25 +966,10 @@ class Modmail(ClaimsMixin, commands.Cog):
                         )
                         await channel.send(embed=cancel_embed)
 
-                ticket_id = await self.config.channel(channel).ticket_id() or "UNKNOWN"
                 main_guild = await self._get_main_guild(guild)
                 member = main_guild.get_member(message.author.id) or guild.get_member(message.author.id)
                 role_name = member.top_role.name if member else "User"
-                date_time_str = now.strftime('%Y-%m-%d %I:%M %p UTC')
-
-                reply_author, reply_text = await self._get_reply_context(message)
-
-                files = [await a.to_file() for a in message.attachments]
-                embed_desc = message.content if message.content else None
-                embed = discord.Embed(description=embed_desc, color=discord.Color.blue(), timestamp=now)
-                embed.set_author(name=message.author.name, icon_url=message.author.display_avatar.url, url=f"https://discord.com/users/{message.author.id}")
-                embed.set_footer(text=f"User ID: {message.author.id} | Ticket ID: {ticket_id} | Role: {role_name} | {date_time_str}")
-                
-                if reply_author and reply_text:
-                    embed.add_field(name=f"💬 Replying to {reply_author}", value=f"> {reply_text}", inline=False)
-
-                await channel.send(embed=embed, files=files)
-                await message.add_reaction("✅")
+                await self._relay_user_message(channel, message, role_name, now)
 
                 pings = [m.mention for m in message.mentions]
                 if pings:
@@ -1091,22 +1020,7 @@ class Modmail(ClaimsMixin, commands.Cog):
                         channel = await self._create_ticket(guild, message.author, dept_name, message.content)
                         if channel:
                             role_name = member.top_role.name if member else "User"
-                            ticket_id = await self.config.channel(channel).ticket_id() or "UNKNOWN"
-                            date_time_str = now.strftime('%Y-%m-%d %I:%M %p UTC')
-                            
-                            reply_author, reply_text = await self._get_reply_context(message)
-
-                            files = [await a.to_file() for a in message.attachments]
-                            embed_desc = message.content if message.content else None
-                            embed = discord.Embed(description=embed_desc, color=discord.Color.blue(), timestamp=now)
-                            embed.set_author(name=message.author.name, icon_url=message.author.display_avatar.url, url=f"https://discord.com/users/{message.author.id}")
-                            embed.set_footer(text=f"User ID: {message.author.id} | Ticket ID: {ticket_id} | Role: {role_name} | {date_time_str}")
-                            
-                            if reply_author and reply_text:
-                                embed.add_field(name=f"💬 Replying to {reply_author}", value=f"> {reply_text}", inline=False)
-
-                            await channel.send(embed=embed, files=files)
-                            await message.add_reaction("✅")
+                            await self._relay_user_message(channel, message, role_name, now)
 
                             pings = [m.mention for m in message.mentions]
                             if pings:
@@ -1151,7 +1065,15 @@ class Modmail(ClaimsMixin, commands.Cog):
                     if ctx.valid:
                         return
                 elif ctx.valid:
-                    return  
+                    return
+
+                reply_id = reply_message_id(message)
+                if reply_id:
+                    linked = await self._staff_link(message.channel.id, reply_id).all()
+                    if linked.get("dms"):
+                        await self._handle_staff_reply(message, native_recipients={int(uid) for uid in linked["dms"]})
+                        return
+                original = await self._fetch_referenced(message.channel, reply_id)
 
                 main_guild = await self._get_main_guild(message.guild)
                 member = main_guild.get_member(message.author.id) or message.guild.get_member(message.author.id)
@@ -1180,7 +1102,9 @@ class Modmail(ClaimsMixin, commands.Cog):
                     timestamp=now
                 )
                 note_embed.set_author(name=staff_name, icon_url=message.author.display_avatar.url, url=f"https://discord.com/users/{message.author.id}")
-                await message.channel.send(embed=note_embed, files=get_files())
+                add_reply_context(note_embed, original)
+                reference = reply_reference(message.channel.id, reply_id) if original else None
+                await message.channel.send(embed=note_embed, files=get_files(), reference=reference, allowed_mentions=NO_MENTIONS)
 
                 pings = [m.mention for m in message.mentions] + [r.mention for r in message.role_mentions]
                 if pings:
@@ -1311,7 +1235,7 @@ class Modmail(ClaimsMixin, commands.Cog):
         if len(target_ids) == 1:
             await interaction.response.defer(ephemeral=True)
             sent = await self._execute_staff_reply_action(interaction.channel, interaction.user, message, anonymous, [])
-            return await interaction.followup.send("Reply sent." if sent else "The assignment changed; the reply was not sent.", ephemeral=True)
+            return await interaction.followup.send("Reply sent." if sent else "No reply was delivered. Check ticket access and whether the recipients can receive DMs.", ephemeral=True)
 
         view = ReplyConfirmationView(self, interaction.user, message, anonymous, attachments=[])
         embed = discord.Embed(
@@ -1355,7 +1279,7 @@ class Modmail(ClaimsMixin, commands.Cog):
         dummy = DummyMsg(interaction.channel, interaction.user, message, interaction.guild, None, [])
         sent = await self._execute_staff_reply_action(interaction.channel, interaction.user, message, False, [], specific_target_id=clean_id)
         if not sent:
-            return await interaction.followup.send("The assignment changed; the reply was not sent.", ephemeral=True)
+            return await interaction.followup.send("No reply was delivered. Check ticket access and whether the recipients can receive DMs.", ephemeral=True)
         
         target_user = self.bot.get_user(clean_id)
         name = target_user.name if target_user else str(clean_id)
@@ -1533,7 +1457,8 @@ class Modmail(ClaimsMixin, commands.Cog):
         anonymous="Close ticket anonymously as Support Team?",
         delay_hours="Number of hours to wait before closing (cancelled if user replies).",
         private="Keep transcript private (sent ONLY to you, omitting the public staff log)?",
-        silent="Close silently without notifying the user?"
+        silent="Close silently without notifying the user?",
+        text_only="Archive text only and skip file attachments and images?"
     )
     @app_commands.default_permissions(manage_messages=True)
     async def ticket_close(
@@ -1543,7 +1468,8 @@ class Modmail(ClaimsMixin, commands.Cog):
         anonymous: bool = False, 
         delay_hours: float = 0.0,
         private: bool = False,
-        silent: bool = False
+        silent: bool = False,
+        text_only: bool = False,
     ):
         if not await self._check_staff_interaction(interaction):
             return
@@ -1564,7 +1490,8 @@ class Modmail(ClaimsMixin, commands.Cog):
                     "anon": anonymous,
                     "closer_id": interaction.user.id,
                     "private": private,
-                    "silent": silent
+                    "silent": silent,
+                    "text_only": text_only,
                 }
 
             for uid in target_ids:
@@ -1589,7 +1516,9 @@ class Modmail(ClaimsMixin, commands.Cog):
             embed=discord.Embed(description="🔒 Closing ticket and archiving transcript...", color=discord.Color.red()), 
             ephemeral=True
         )
-        await self._execute_close(interaction.channel, reason, anonymous, interaction.user.id, private, silent)
+        await self._execute_close(
+            interaction.channel, reason, anonymous, interaction.user.id, private, silent, text_only=text_only
+        )
 
     @commands.group(name="modmailset")
     @commands.admin_or_permissions(manage_guild=True)
