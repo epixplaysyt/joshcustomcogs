@@ -23,3 +23,13 @@ Transcripts use a compact channel layout with message times, staff labels, embed
 The archive is self-contained and does not depend on signed Discord attachment URLs. Linked external images are listed as external links instead of broken previews. If the HTML exceeds Discord's upload limit, a ZIP containing the same HTML is attempted. If an attachment cannot be read, or the complete archive still exceeds the upload limit, the ticket is kept and the failure is reported in the channel.
 
 Reload the cog and enable/sync the new application commands through Red after updating.
+
+
+Message syncing
+---------------
+
+Use Discord’s **Reply** action on a forwarded message in the ticket channel to reply to the people linked to that message. Replies to internal notes stay in the staff channel. For newer messages, the bot uses Discord’s native reply reference where it has a matching message, with a short excerpt for context. Older messages remain available through the existing reply commands.
+
+Deleting a DM marks its staff copy as deleted and keeps the original text and copied attachments for the transcript. Deleting the staff copy of an outgoing reply removes the bot’s delivered copies from recipients’ DMs. Reactions appear on the matching message as bot reactions. Removing the last matching reaction on one side removes the bot’s reaction on the other.
+
+If a full transcript is too large, use `/modmail close text_only:True`. This keeps the conversation, reply context and attachment names, and skips file contents and profile pictures. The ticket closes after the archive is delivered. Reload Ticketmail and sync slash commands to see the new option.

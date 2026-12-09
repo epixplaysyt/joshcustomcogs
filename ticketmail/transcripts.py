@@ -10,6 +10,8 @@ from html import escape
 import discord
 import aiohttp
 
+from .relay import reply_message_id
+
 
 class TranscriptAttachmentError(Exception):
     pass
@@ -126,7 +128,7 @@ main{min-width:0}.topbar{height:54px;display:flex;align-items:center;gap:12px;pa
 """
 
 
-async def render_transcript(cog, channel, owners_text, closer_display, reason, ticket_id):
+async def render_transcript(cog, channel, owners_text, closer_display, reason, ticket_id, *, text_only=False):
     records = []
     avatars = {}
     avatar_slots = []
@@ -172,32 +174,45 @@ async def render_transcript(cog, channel, owners_text, closer_display, reason, t
             footer = f'<div class="embed-footer">{escape(embed.footer.text)}</div>' if embed.footer and embed.footer.text else ""
             if title or description or fields:
                 embeds.append(f'<div class="embed">{title}{description}{fields}{footer}</div>')
-            for media in (embed.image, embed.thumbnail):
+            for media in (() if text_only else (embed.image, embed.thumbnail)):
                 if media and media.url and not any(str(a.url) == media.url for a in message.attachments):
                     url = safe_url(media.url)
                     if url:
                         embeds.append(f'<div class="external"><a href="{url}" target="_blank" rel="noopener noreferrer">Open linked image</a> · External media</div>')
         attachments = []
         for attachment in message.attachments:
-            attachments.append(await attachment_card(attachment))
+            if text_only:
+                attachments.append(f'<div class="external">Attachment omitted: {escape(attachment.filename)}</div>')
+            else:
+                attachments.append(await attachment_card(attachment))
             attachment_count += 1
         timestamp = message.created_at.strftime("%H:%M UTC")
         initial = escape(name[:1].upper())
-        token = f"__avatar_{avatar_nonce}_{len(records)}__"
-        avatar_slots.append((len(records), token, avatar_url, name, initial))
-        initial = token
-        records.append(f'<article class="message {"staff" if staff else ""}"><div class="avatar">{initial}</div><div class="msg-body"><div class="msg-header"><span class="username">{escape(name)}</span>{badge}<time class="timestamp">{timestamp}</time></div><div class="content">{escape(content)}</div>{"".join(embeds)}{"".join(attachments)}</div></article>')
+        if not text_only:
+            token = f"__avatar_{avatar_nonce}_{len(records)}__"
+            avatar_slots.append((len(records), token, avatar_url, name, initial))
+            initial = token
+        message_id = getattr(message, "id", None)
+        anchor = f' id="message-{message_id}"' if message_id else ""
+        reply_id = reply_message_id(message)
+        reply = f'<div class="external"><a href="#message-{reply_id}">Jump to replied message</a></div>' if reply_id else ""
+        records.append(f'<article{anchor} class="message {"staff" if staff else ""}"><div class="avatar">{initial}</div><div class="msg-body"><div class="msg-header"><span class="username">{escape(name)}</span>{badge}<time class="timestamp">{timestamp}</time></div>{reply}<div class="content">{escape(content)}</div>{"".join(embeds)}{"".join(attachments)}</div></article>')
         count += 1
-    urls = list(dict.fromkeys(slot[2] for slot in avatar_slots if slot[2]))[:100]
-    await fetch_avatars(urls, avatars)
-    for index, token, url, author_name, fallback in avatar_slots:
-        picture = avatars.get(url)
-        avatar = f'<img src="{picture}" alt="{escape(author_name, quote=True)}" style="width:100%;height:100%;object-fit:cover">' if picture else fallback
-        records[index] = records[index].replace(token, avatar)
+    if not text_only:
+        urls = list(dict.fromkeys(slot[2] for slot in avatar_slots if slot[2]))[:100]
+        await fetch_avatars(urls, avatars)
+        for index, token, url, author_name, fallback in avatar_slots:
+            picture = avatars.get(url)
+            avatar = f'<img src="{picture}" alt="{escape(author_name, quote=True)}" style="width:100%;height:100%;object-fit:cover">' if picture else fallback
+            records[index] = records[index].replace(token, avatar)
     name = escape(channel.name)
     guild_name = escape(channel.guild.name)
     title = escape(str(ticket_id))
-    html = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src data:; base-uri 'none'; form-action 'none'"><title>#{name} · {title}</title><style>{STYLE}</style></head><body><div class="app"><aside class="sidebar"><div class="server">{guild_name}</div><div class="section">Ticket archive</div><div class="channel"><span class="hash">#</span>{name}</div><p class="sidebar-note">A saved copy of this support conversation.<br><br>Attachments are included in this file and can be downloaded without opening Discord.</p></aside><main><header class="topbar"><strong><span class="hash">#</span>{name}</strong><small>Ticket {title}</small></header><section class="intro"><div class="channel-icon">#</div><h1>{name}</h1><p>Support conversation in {guild_name}</p><div class="metadata"><span>Participants <b>{escape(owners_text)}</b></span><span>Closed by <b>{escape(closer_display)}</b></span><span><b>{count}</b> messages · <b>{attachment_count}</b> attachments</span></div><div class="reason">Closure reason: {escape(reason)}</div></section><section class="messages">{"".join(records)}</section><footer class="end">End of transcript · {datetime.datetime.now(datetime.timezone.utc).strftime('%d %B %Y, %H:%M UTC')}</footer></main></div></body></html>'''
+    archive_note = (
+        "Text-only transcript. Attachments and profile pictures are omitted."
+        if text_only else "Attachments are included and can be downloaded without opening Discord."
+    )
+    html = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src data:; base-uri 'none'; form-action 'none'"><title>#{name} · {title}</title><style>{STYLE}</style></head><body><div class="app"><aside class="sidebar"><div class="server">{guild_name}</div><div class="section">Ticket archive</div><div class="channel"><span class="hash">#</span>{name}</div><p class="sidebar-note">A saved copy of this support conversation.<br><br>{archive_note}</p></aside><main><header class="topbar"><strong><span class="hash">#</span>{name}</strong><small>Ticket {title}</small></header><section class="intro"><div class="channel-icon">#</div><h1>{name}</h1><p>Support conversation in {guild_name}</p><div class="metadata"><span>Participants <b>{escape(owners_text)}</b></span><span>Closed by <b>{escape(closer_display)}</b></span><span><b>{count}</b> messages · <b>{attachment_count}</b> attachments</span></div><div class="reason">Closure reason: {escape(reason)}</div></section><section class="messages">{"".join(records)}</section><footer class="end">End of transcript · {datetime.datetime.now(datetime.timezone.utc).strftime('%d %B %Y, %H:%M UTC')}</footer></main></div></body></html>'''
     data = html.encode("utf-8")
     limit = getattr(channel.guild, "filesize_limit", 10 * 1024 * 1024)
     if len(data) > limit:
@@ -207,5 +222,5 @@ async def render_transcript(cog, channel, owners_text, closer_display, reason, t
         if archive.tell() <= limit:
             archive.seek(0)
             return discord.File(archive, filename=f"transcript_{ticket_id}.zip")
-        raise TranscriptAttachmentError(f"The complete transcript exceeds the server upload limit of {format_size(limit)}, even when compressed. The ticket has been kept; its attachments need to be archived before closing.")
+        raise TranscriptAttachmentError(f"The transcript exceeds the server upload limit of {format_size(limit)}, even when compressed. The ticket has been kept.")
     return discord.File(io.BytesIO(data), filename=f"transcript_{ticket_id}.html")

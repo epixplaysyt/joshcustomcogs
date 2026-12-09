@@ -166,18 +166,7 @@ class TicketConfirmationView(discord.ui.View):
                 ticket_id = await self.cog.config.channel(channel).ticket_id() or "UNKNOWN"
                 import datetime
                 now = datetime.datetime.now(datetime.timezone.utc)
-                date_time_str = now.strftime('%Y-%m-%d %I:%M %p UTC')
-                
-                files = [await a.to_file() for a in self.initial_message.attachments]
-                embed = discord.Embed(
-                    description=self.initial_message.content, 
-                    color=discord.Color.blue(), 
-                    timestamp=now
-                )
-                embed.set_author(name=self.user.name, icon_url=self.user.display_avatar.url, url=f"https://discord.com/users/{self.user.id}")
-                embed.set_footer(text=f"User ID: {self.user.id} | Ticket ID: {ticket_id} | Role: {role_name} | {date_time_str}")
-                
-                await channel.send(embed=embed, files=files)
+                await self.cog._relay_user_message(channel, self.initial_message, role_name, now)
 
                 pings = [m.mention for m in self.initial_message.mentions]
                 if pings:
@@ -238,7 +227,7 @@ class UserCloseConfirmationView(discord.ui.View):
             pass
 
 class ReplyConfirmationView(discord.ui.View):
-    def __init__(self, cog, author: discord.User, message_content: str, anonymous: bool, attachments=None, specific_target_id=None):
+    def __init__(self, cog, author: discord.User, message_content: str, anonymous: bool, attachments=None, specific_target_id=None, *, reply_to=None, recipients=None):
         super().__init__(timeout=300)
         self.cog = cog
         self.author = author
@@ -246,9 +235,11 @@ class ReplyConfirmationView(discord.ui.View):
         self.anonymous = anonymous
         self.attachments = attachments or []
         self.specific_target_id = specific_target_id
+        self.reply_to = reply_to
+        self.recipients = recipients
         self.message = None
 
-    @discord.ui.button(label="Yes, Send to All", style=discord.ButtonStyle.success, emoji="✅")
+    @discord.ui.button(label="Send reply", style=discord.ButtonStyle.success, emoji="✅")
     async def confirm_reply(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.author:
             return await interaction.response.send_message("❌ You cannot use this button.", ephemeral=True)
@@ -263,8 +254,9 @@ class ReplyConfirmationView(discord.ui.View):
             channel=interaction.channel, author=self.author,
             content=self.message_content, anonymous=self.anonymous,
             attachments=self.attachments, specific_target_id=self.specific_target_id,
+            reply_to=self.reply_to, recipients=self.recipients,
         )
-        text = "Reply sent to all recipients." if sent else "The ticket assignment changed. The reply was not sent."
+        text = "Reply sent to the selected recipients." if sent else "No reply was delivered. Check ticket access and whether the recipients can receive DMs."
         await interaction.edit_original_response(content=text, embed=None, view=self)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, emoji="✖️")
