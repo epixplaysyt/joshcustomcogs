@@ -121,6 +121,7 @@ class RelayMixin:
                 channel.id, staff_message.id, {str(message.author.id): [message.channel.id, message.id]},
                 sender_id=message.author.id,
             )
+            await self._start_response_wait(channel, message.author.id, getattr(message, "created_at", now))
 
     async def _relay_deleted_message(self, guild_id, channel_id, message_id):
         async with self._relay_lock:
@@ -173,6 +174,7 @@ class RelayMixin:
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel):
         await self._clear_ticket_relays(channel.id)
+        await self._clear_response_waits(channel.guild, channel.id)
 
     async def _relay_reaction(self, payload, *, added):
         if payload.user_id == self.bot.user.id:

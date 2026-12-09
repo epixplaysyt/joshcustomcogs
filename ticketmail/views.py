@@ -154,7 +154,10 @@ class TicketConfirmationView(discord.ui.View):
             self.stop()
             
             try:
-                channel = await self.cog._create_ticket(self.guild, self.user, dept_name, self.initial_message.content)
+                channel = await self.cog._create_ticket(
+                    self.guild, self.user, dept_name, self.initial_message.content,
+                    initial_message_created_at=self.initial_message.created_at,
+                )
             except Exception:
                 await interaction.message.edit(content="❌ Failed to create ticket. Please ensure the bot has 'Manage Channels' permissions.", view=None)
                 return

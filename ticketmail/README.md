@@ -33,3 +33,12 @@ Use Discord’s **Reply** action on a forwarded message in the ticket channel to
 Deleting a DM marks its staff copy as deleted and keeps the original text and copied attachments for the transcript. Deleting the staff copy of an outgoing reply removes the bot’s delivered copies from recipients’ DMs. Reactions appear on the matching message as bot reactions. Removing the last matching reaction on one side removes the bot’s reaction on the other.
 
 If a full transcript is too large, use `/modmail close text_only:True`. This keeps the conversation, reply context and attachment names, and skips file contents and profile pictures. The ticket closes after the archive is delivered. Reload Ticketmail and sync slash commands to see the new option.
+
+Response times
+--------------
+
+Use `/modmail responsetimes` in the staff server to see each department's averages and sample counts. Set the optional `department` field to show one department. Department staff and administrators can use the command. The opening message shows the measured average for its department and support-hours category.
+
+The clock starts at each participant's first unanswered DM and stops when Discord delivers a staff reply to that participant. Follow-up DMs do not restart the clock. Automated replies, internal notes and failed DM attempts do not count. The report groups samples by the time the DM arrived, using the support hours configured in UTC. A transfer keeps the user's original wait and credits the department assigned when staff replies.
+
+Averages start fresh under this measurement. The earlier numbers remain in storage but are excluded because they included replies that may not have reached the user.
