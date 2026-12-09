@@ -41,3 +41,14 @@ def parse_duration(value, now=None):
     if not 0 < seconds <= 100 * 366 * 86400:
         raise ValueError("The duration must be positive and no longer than 100 years.")
     return seconds
+
+
+def format_duration(seconds):
+    if seconds is None:
+        return "Permanent"
+    parts = []
+    for unit, size in (("week", 604800), ("day", 86400), ("hour", 3600), ("minute", 60), ("second", 1)):
+        amount, seconds = divmod(seconds, size)
+        if amount:
+            parts.append(f"{amount} {unit}{'s' if amount != 1 else ''}")
+    return ", ".join(parts) or "0 seconds"

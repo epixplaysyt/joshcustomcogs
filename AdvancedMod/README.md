@@ -34,8 +34,19 @@ After updating, reload the cog and enable/sync the updated commands through Red.
 Evidence
 --------
 
-Image evidence appears inside moderation and request embeds. Discord image attachments are copied into the log when available (up to 10 MiB); signed attachment URLs are supported. Other image links show a preview, and Discord message/channel links show the channel and server. Original evidence links remain visible.
+Discord images are uploaded directly to the moderation log or request message when available (up to 10 MiB). Signed Discord attachment links are supported. For images hosted elsewhere, upload the file to Discord to include it as an attachment. External URLs remain links, and Discord message/channel links show the channel and server. Durations use readable units such as `1 week` or `1 hour, 30 minutes`.
 
 Class I and higher can use `[p]addevidence <case number or log message link/ID> <evidence link>` or `/addevidence` with an attachment. For prefix commands, upload the attachment with the command. Log links/IDs must refer to the configured AdvancedMod log channel in the current server. Staff must be able to view the destination log channel.
 
 Additional evidence is posted as a reply to the original log with the submitting staff member's identity. For Red cases, the reason also gains the evidence and reply link. New AdvancedMod logs show their Red case number when case creation is enabled. Existing cases can use their Red log message; older AdvancedMod logs can be referenced by message link or ID. Original messages and attachments are preserved.
+
+
+Log forwarding
+--------------
+
+From the source server, the bot owner can run `[p]advmodset forwardlogs <channel ID>` to copy new moderation action and additional evidence logs to a text channel in another server. Use `0` to disable forwarding. The bot must be in both servers and have View Channel, Send Messages, Embed Links and Attach Files in the destination. Use a private staff channel, as copies include evidence and case details.
+
+The source server retains its regular logs, case numbers, approval requests and appeal controls. Forwarded copies include the source server and the evidence attachment when available.
+
+
+New action logs in the source server include **Add evidence** and **Edit details** for Class I and higher. The evidence form accepts a Discord upload or a link and posts it as a reply to the original log. Edit details changes the displayed reason, records the latest editor and edit time, and updates the forwarded copy when available. The underlying punishment and its Red case reason stay as recorded. Long reasons use **Previous** and **Next**. The buttons work after reload, and the existing `addevidence` command also works on older logs.

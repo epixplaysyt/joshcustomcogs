@@ -2,16 +2,23 @@ import discord
 from redbot.core import commands, Config, modlog
 from discord.ext import tasks
 from discord import app_commands
+import asyncio
 import datetime
+import logging
 import time
 import uuid
 import typing
 from types import SimpleNamespace
 
-from .durations import parse_duration
+from .durations import format_duration, parse_duration
 from .appeals import AppealsMixin, AppealEntryView, AppealReviewView, serialize_appeal_action
 
-from .evidence import prepare_proof_delivery, add_proof_field, format_proof_link, discord_link_path
+from .log_views import DETAILS_PER_PAGE, LogView, render_log
+from .evidence import prepare_proof_delivery, add_proof_field, format_proof_link, discord_link_path, copy_proof_file
+
+
+log = logging.getLogger("red.joshcustomcogs.AdvancedMod")
+
 
 class BanConflictView(discord.ui.View):
     def __init__(self, cog, target: typing.Union[discord.Member, discord.User], moderator: typing.Union[discord.Member, discord.User], new_action_type: str, reason: str, proof: str, temp_duration: int = None, appealable: bool = True):
@@ -34,7 +41,7 @@ class BanConflictView(discord.ui.View):
         
         if self.new_action_type == "tempban":
             await self.cog._execute_ban_action(interaction.guild, self.target, self.moderator, self.reason, self.proof, appealable=self.appealable, temp_duration=self.temp_duration, is_override=True)
-            await interaction.followup.send(f"✅ Adjusted ban for **{self.target}** to a Temporary Ban ({self.temp_duration} seconds).")
+            await interaction.followup.send(f"✅ Adjusted ban for **{self.target}** to a Temporary Ban ({format_duration(self.temp_duration)}).")
         else:
             await self.cog._execute_ban_action(interaction.guild, self.target, self.moderator, self.reason, self.proof, appealable=self.appealable, temp_duration=None, is_override=True)
             await interaction.followup.send(f"✅ Adjusted ban for **{self.target}** to a Permanent Ban.")
@@ -88,7 +95,7 @@ class DynamicRequestView(discord.ui.View):
         target_id = req["target"]
         target = guild.get_member(target_id) or await self.cog.bot.fetch_user(target_id)
         reason = f"Request {req_id} approved by {interaction.user} | Original: {req['reason']}"
-        proof = req["proof"]
+        proof = interaction.message.attachments[0].url if interaction.message.attachments else req["proof"]
         appealable = req.get("appealable", True)
 
         if "review" in req_type:
@@ -110,21 +117,20 @@ class DynamicRequestView(discord.ui.View):
         log_embed.add_field(name="Target", value=f"{target.mention if hasattr(target, 'mention') else 'Unknown'} ({target_id})", inline=False)
         log_embed.add_field(name="Requested By", value=f"<@{req['author']}>", inline=True)
         log_embed.add_field(name="Approved By", value=interaction.user.mention, inline=True)
-        log_embed.add_field(name="Reason", value=reason, inline=False)
+        log_embed.add_field(name="Reason", value=reason[:1024], inline=False)
         log_embed.add_field(name="Appealable", value="Yes" if appealable else "No", inline=True)
-        if "duration_str" in req:
+        if "duration" in req:
+            log_embed.add_field(name="Duration", value=format_duration(req["duration"]), inline=True)
+        elif req.get("duration_str"):
             log_embed.add_field(name="Duration", value=req["duration_str"], inline=True)
-            
-        file_to_send = None
-        if proof and proof != "None Provided":
-            display_text, file_obj = await prepare_proof_delivery(proof)
-            add_proof_field(log_embed, proof, display_text, file_obj)
-            file_to_send = file_obj
 
-        if file_to_send:
-            await interaction.message.edit(content=None, embed=log_embed, view=disabled_view, attachments=[file_to_send])
-        else:
-            await interaction.message.edit(content=None, embed=log_embed, view=disabled_view, attachments=[])
+        attachments = list(interaction.message.attachments)
+        if not attachments:
+            display, file = await prepare_proof_delivery(proof)
+            add_proof_field(log_embed, display, file)
+            if file:
+                attachments.append(file)
+        await interaction.message.edit(content=None, embed=log_embed, view=disabled_view, attachments=attachments)
 
         async with self.cog.config.guild(guild).active_requests() as data:
             if req_id in data: del data[req_id]
@@ -170,6 +176,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         
         default_guild = {
             "mod_channel": None,
+            "forward_log_channel": None,
             "case_logs": {},
             "appeal_link": None,
             "base_mod_role": None,
@@ -189,16 +196,23 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         
         self.config.register_guild(**default_guild)
         self.config.register_member(**default_member)
+        self.config.init_custom("ACTION_LOG", 2)
+        self._log_lock = asyncio.Lock()
+        self._action_log_view = None
         self.init_appeals()
         self.appeal_notifier.start()
 
     async def cog_load(self):
         self.bot.add_view(DynamicRequestView(self))
+        self._action_log_view = LogView(self)
+        self.bot.add_view(self._action_log_view)
         self.bot.add_view(AppealEntryView(self))
         self.bot.add_view(AppealReviewView(self))
 
     def cog_unload(self):
         self.appeal_notifier.cancel()
+        if self._action_log_view is not None:
+            self._action_log_view.stop()
 
     async def _has_level_member(self, guild: discord.Guild, member: discord.Member, level: int) -> bool:
         if member.guild_permissions.administrator:
@@ -260,31 +274,133 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         except discord.HTTPException:
             pass
 
+    async def _forward_channel(self, guild):
+        channel_id = await self.config.guild(guild).forward_log_channel()
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+        if isinstance(channel, discord.TextChannel) and channel.guild.id != guild.id:
+            return channel
+        if channel_id:
+            log.warning("Forwarding channel %s is unavailable for guild %s.", channel_id, guild.id)
+        return None
+
+    @staticmethod
+    def _add_log_source(embed, guild):
+        if len(embed) + len(guild.name) + 40 <= 6000:
+            embed.add_field(name="Source server", value=f"{guild.name} (`{guild.id}`)", inline=False)
+
+    async def _forward_log(self, guild, channel, embed, file):
+        forwarded = embed.copy()
+        self._add_log_source(forwarded, guild)
+        try:
+            return await channel.send(
+                embed=forwarded,
+                allowed_mentions=discord.AllowedMentions.none(),
+                **({"file": file} if file else {}),
+            )
+        except discord.HTTPException:
+            log.warning("Could not forward the moderation log from guild %s to channel %s.", guild.id, channel.id, exc_info=True)
+        finally:
+            if file:
+                file.close()
+
+    def log_record(self, guild_id, message_id):
+        return self.config.custom("ACTION_LOG", str(guild_id), str(message_id))
+
+    async def _render_action_log(self, message, record):
+        view = LogView(self, paginated=len(record["details"]) > DETAILS_PER_PAGE)
+        try:
+            await message.edit(embed=render_log(record), view=view)
+        finally:
+            view.stop()
+
+    def _forwarded_action_embed(self, record):
+        embed = discord.Embed.from_dict(record["embed"])
+        details = record["details"] or "No reason provided."
+        embed.description = details
+        if len(details) > 4000:
+            source = record.get("jump_url")
+            suffix = f"\n… [Read all pages in the source log]({source})" if source else "\n… Additional details were shortened."
+            embed.description = details[:4096 - len(suffix)] + suffix
+        if record.get("editor"):
+            embed.add_field(name="Edited by", value=record["editor"], inline=False)
+        return embed
+
+    async def edit_log_details(self, interaction, message, revision, details):
+        async with self._log_lock:
+            storage = self.log_record(interaction.guild.id, message.id)
+            record = await storage.all()
+            if not record or record.get("revision", 0) != revision:
+                return await interaction.followup.send("The log changed. Open Edit details again.", ephemeral=True)
+            record["details"] = details
+            record["editor"] = f"{interaction.user.display_name} (`{interaction.user.id}`) · <t:{int(time.time())}:R>"
+            record["revision"] = revision + 1
+            try:
+                await self._render_action_log(message, record)
+            except discord.HTTPException:
+                return await interaction.followup.send("Could not edit the moderation log.", ephemeral=True)
+            await storage.set(record)
+            forward_channel = await self._forward_channel(interaction.guild)
+            if forward_channel and record.get("forward_channel") == forward_channel.id:
+                try:
+                    mirrored = self._forwarded_action_embed(record)
+                    self._add_log_source(mirrored, interaction.guild)
+                    await forward_channel.get_partial_message(record["forward_message"]).edit(embed=mirrored)
+                except discord.HTTPException:
+                    log.warning("Could not update forwarded log for message %s.", message.id, exc_info=True)
+        await interaction.followup.send("Log details updated.", ephemeral=True)
+
+    @serialize_appeal_action
+    async def add_log_evidence(self, interaction, message, link, attachment):
+        record = await self.log_record(interaction.guild.id, message.id).all()
+        case = None
+        if record.get("case"):
+            try:
+                case = await modlog.get_case(record["case"], interaction.guild, self.bot)
+            except RuntimeError:
+                pass
+        proof = self._get_proof(link, attachment)
+        await self._post_additional_evidence(interaction.guild, interaction.user, message, proof, attachment, case, interaction.followup.send)
+
     async def log_immediate_action(self, guild: discord.Guild, action: str, target: typing.Union[discord.Member, discord.User], moderator: typing.Union[discord.Member, discord.User], reason: str, proof: str, duration_minutes: int = None, duration_days: int = None, duration_str: str = None, appealable: bool = True, duration_seconds: int = None):
         log_message = None
+        record = None
         channel_id = await self.config.guild(guild).mod_channel()
-        if channel_id:
-            channel = guild.get_channel(channel_id)
-            if channel:
-                embed = discord.Embed(title=f"⚡ Mod Action: {action}", color=discord.Color.red(), timestamp=datetime.datetime.now(datetime.timezone.utc))
-                embed.add_field(name="Target", value=f"{target.mention} ({target.id})", inline=False)
-                embed.add_field(name="Moderator", value=f"{moderator.mention} ({moderator.id})", inline=False)
-                embed.add_field(name="Reason", value=reason, inline=False)
-                if duration_minutes: embed.add_field(name="Duration", value=f"{duration_minutes} Minutes", inline=True)
-                if duration_days: embed.add_field(name="Duration", value=f"{duration_days} Days", inline=True)
-                if duration_str: embed.add_field(name="Duration", value=duration_str, inline=True)
-                embed.add_field(name="Appealable", value="Yes" if appealable else "No", inline=True)
-                
-                file_to_send = None
-                if proof and proof != "None Provided":
-                    display_text, file_obj = await prepare_proof_delivery(proof)
-                    add_proof_field(embed, proof, display_text, file_obj)
-                    file_to_send = file_obj
+        channel = guild.get_channel(channel_id) if channel_id else None
+        forward_channel = await self._forward_channel(guild)
+        forward_file = None
+        evidence_reference = proof
+        if channel or forward_channel:
+            embed = discord.Embed(title=f"⚡ Mod Action: {action}", color=discord.Color.red(), timestamp=discord.utils.utcnow())
+            embed.add_field(name="Target", value=f"{target.mention} ({target.id})", inline=False)
+            embed.add_field(name="Moderator", value=f"{moderator.mention} ({moderator.id})", inline=False)
+            if duration_seconds is not None:
+                duration_str = format_duration(duration_seconds)
+            elif duration_minutes is not None:
+                duration_str = format_duration(duration_minutes * 60)
+            elif duration_days is not None:
+                duration_str = format_duration(duration_days * 86400)
+            elif "ban" in action.lower():
+                duration_str = "Permanent"
+            if duration_str:
+                embed.add_field(name="Duration", value=duration_str, inline=True)
+            embed.add_field(name="Appealable", value="Yes" if appealable else "No", inline=True)
 
-                if file_to_send:
-                    log_message = await channel.send(embed=embed, file=file_to_send)
-                else:
-                    log_message = await channel.send(embed=embed)
+            display, file = await prepare_proof_delivery(proof)
+            add_proof_field(embed, display, file)
+            record = {"embed": embed.to_dict(), "details": reason, "channel_id": channel_id}
+            if forward_channel:
+                forward_file = copy_proof_file(file) if channel else file
+            if channel:
+                try:
+                    log_message = await channel.send(embed=render_log(record), **({"file": file} if file else {}))
+                    record["jump_url"] = log_message.jump_url
+                    if file:
+                        evidence_reference = log_message.jump_url
+                except discord.HTTPException:
+                    log.warning("Could not post the moderation log in channel %s.", channel_id, exc_info=True)
+                finally:
+                    if file:
+                        file.close()
 
         action_lower = action.lower()
         modlog_type = None
@@ -316,16 +432,28 @@ class AdvancedMod(AppealsMixin, commands.Cog):
                     action_type=modlog_type,
                     user=target,
                     moderator=moderator,
-                    reason=f"{reason} | Evidence: {proof} | Appealable: {appealable}",
+                    reason=f"{reason} | Evidence: {evidence_reference} | Appealable: {appealable}",
                     until=until_time
                 )
+                if case and (log_message or forward_channel):
+                    embed.set_footer(text=f"Case #{case.case_number}")
+                    record["case"] = case.case_number
+                    record["embed"] = embed.to_dict()
                 if case and log_message:
                     async with self.config.guild(guild).case_logs() as logs:
                         logs[str(case.case_number)] = {"channel": channel_id, "message": log_message.id}
-                    embed.set_footer(text=f"Case #{case.case_number}")
-                    await log_message.edit(embed=embed)
             except Exception:
-                pass
+                log.exception("Could not record the Red moderation case for guild %s.", guild.id)
+        if forward_channel:
+            mirrored = await self._forward_log(guild, forward_channel, self._forwarded_action_embed(record), forward_file)
+            if mirrored and log_message:
+                record.update(forward_channel=forward_channel.id, forward_message=mirrored.id)
+        if log_message:
+            await self.log_record(guild.id, log_message.id).set(record)
+            try:
+                await self._render_action_log(log_message, record)
+            except discord.HTTPException:
+                log.warning("Could not add controls to moderation log %s.", log_message.id, exc_info=True)
 
     @commands.hybrid_command(name="addevidence", description="[Class I+] Add evidence to a case number or moderation log link/ID.")
     @commands.guild_only()
@@ -380,22 +508,38 @@ class AdvancedMod(AppealsMixin, commands.Cog):
             return await ctx.send("That case has no available log message to attach evidence to.", ephemeral=True)
         if not log_message.channel.permissions_for(ctx.author).view_channel:
             return await ctx.send("You need access to the log channel to add evidence.", ephemeral=True)
+        await self._post_additional_evidence(ctx.guild, ctx.author, log_message, proof, attachment, case, ctx.send)
+
+    async def _post_additional_evidence(self, guild, author, log_message, proof, attachment, case, respond):
         embed = discord.Embed(title="Additional evidence", description=f"[Original log]({log_message.jump_url})", color=discord.Color.blue(), timestamp=discord.utils.utcnow())
-        embed.add_field(name="Added by", value=f"{ctx.author.mention} ({ctx.author.id})", inline=False)
+        embed.add_field(name="Added by", value=f"{author.mention} ({author.id})", inline=False)
         display, file = await prepare_proof_delivery(proof)
+        forward_channel = await self._forward_channel(guild)
+        forward_file = None
         try:
-            if attachment and file is None and attachment.size <= min(ctx.guild.filesize_limit, 10 * 1024 * 1024):
+            if attachment and file is None and attachment.size <= min(guild.filesize_limit, 10 * 1024 * 1024):
                 file = await attachment.to_file()
-            add_proof_field(embed, proof, display, file)
+            add_proof_field(embed, display, file)
+            if case:
+                embed.set_footer(text=f"Case #{case.case_number}")
+            if forward_channel:
+                forward_file = copy_proof_file(file)
             sent = await log_message.channel.send(embed=embed, reference=log_message, mention_author=False, allowed_mentions=discord.AllowedMentions.none(), **({"file": file} if file else {}))
         except discord.HTTPException:
-            return await ctx.send("Evidence could not be posted. Check the bot's log-channel permissions.", ephemeral=True)
+            if forward_file:
+                forward_file.close()
+            return await respond("Evidence could not be posted. Check the bot's log-channel permissions.", ephemeral=True)
+        finally:
+            if file:
+                file.close()
+        if forward_channel:
+            await self._forward_log(guild, forward_channel, embed, forward_file)
         if case:
             try:
-                await case.edit({"reason": f"{case.reason or ''}\nAdditional evidence by {ctx.author} ({ctx.author.id}): {proof} | Log: {sent.jump_url}", "amended_by": ctx.author, "modified_at": time.time()})
+                await case.edit({"reason": f"{case.reason or ''}\nAdditional evidence by {author} ({author.id}): {proof if not file else 'See attached file'} | Log: {sent.jump_url}", "amended_by": author, "modified_at": time.time()})
             except Exception:
-                return await ctx.send(f"Evidence posted: {sent.jump_url}. The Red case could not be updated.", ephemeral=True)
-        await ctx.send(f"Evidence added: {sent.jump_url}", ephemeral=True)
+                return await respond(f"Evidence posted: {sent.jump_url}. The Red case could not be updated.", ephemeral=True)
+        await respond(f"Evidence added: {sent.jump_url}", ephemeral=True)
 
     async def create_request(self, ctx: commands.Context, req_type: str, target: typing.Union[discord.Member, discord.User], reason: str, proof: str, ping_level: int, extra_data: dict = None, appealable: bool = True):
         channel_id = await self.config.guild(ctx.guild).mod_channel()
@@ -416,17 +560,13 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         embed = discord.Embed(title=f"⏳ Pending Request: {req_type.title()}", description=f"ID: `{req_id}`\nReview the details below and select an action.", color=discord.Color.orange())
         embed.add_field(name="Target", value=f"{target.mention} ({target.id})", inline=False)
         embed.add_field(name="Requested By", value=ctx.author.mention, inline=False)
-        embed.add_field(name="Reason", value=reason, inline=False)
+        embed.add_field(name="Reason", value=reason[:1024], inline=False)
         embed.add_field(name="Appealable", value="Yes" if appealable else "No", inline=True)
-        if extra_data:
-            for k, v in extra_data.items():
-                embed.add_field(name=k.replace("_", " ").title(), value=str(v), inline=True)
-        
-        file_to_send = None
-        if proof and proof != "None Provided":
-            display_text, file_obj = await prepare_proof_delivery(proof)
-            add_proof_field(embed, proof, display_text, file_obj)
-            file_to_send = file_obj
+        if extra_data and "duration" in extra_data:
+            embed.add_field(name="Duration", value=format_duration(extra_data["duration"]), inline=True)
+
+        display, file_to_send = await prepare_proof_delivery(proof)
+        add_proof_field(embed, display, file_to_send)
 
         if file_to_send:
             msg = await channel.send(content=f"Attention required: {ping_mention}", embed=embed, file=file_to_send, view=DynamicRequestView(self))
@@ -497,6 +637,23 @@ class AdvancedMod(AppealsMixin, commands.Cog):
     async def set_channel(self, ctx, channel: discord.TextChannel):
         await self.config.guild(ctx.guild).mod_channel.set(channel.id)
         await ctx.send(f"Unified tracking channel locked to: {channel.mention}")
+
+    @advmodset.command(name="forwardlogs", description="Copy moderation logs to a text channel in another server. Use 0 to disable.")
+    @commands.is_owner()
+    async def set_log_forwarding(self, ctx, channel_id: str):
+        if channel_id == "0":
+            await self.config.guild(ctx.guild).forward_log_channel.clear()
+            return await ctx.send("Moderation log forwarding is off.")
+        if not channel_id.isascii() or not channel_id.isdigit() or len(channel_id) > 20:
+            return await ctx.send("Enter a destination channel ID, or 0 to disable forwarding.")
+        channel = self.bot.get_channel(int(channel_id))
+        if not isinstance(channel, discord.TextChannel) or channel.guild.id == ctx.guild.id:
+            return await ctx.send("Choose a text channel in another server the bot has joined.")
+        permissions = channel.permissions_for(channel.guild.me)
+        if not all((permissions.view_channel, permissions.send_messages, permissions.embed_links, permissions.attach_files)):
+            return await ctx.send("The bot needs View Channel, Send Messages, Embed Links and Attach Files in the destination channel.")
+        await self.config.guild(ctx.guild).forward_log_channel.set(channel.id)
+        await ctx.send(f"Moderation logs from this server will also be sent to #{channel.name} in {channel.guild.name}.", allowed_mentions=discord.AllowedMentions.none())
 
     @advmodset.command(name="appeallink", description="Set the URL link for automated ban appeal notifications.")
     async def set_appeal(self, ctx, link: str):
@@ -701,9 +858,9 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         if await self._has_level(ctx, 3):
             await self._process_ban(ctx.guild, target, ctx.author, reason, proof_data, appealable=allow_appeals, temp_duration=seconds, ctx=ctx)
         else:
-            req_type = f"tempban ({duration})" if seconds else "permban"
+            req_type = "tempban" if seconds else "permban"
             await ctx.send(f"⏳ Verification request for ban sent to Class III+ moderators.")
-            await self.create_request(ctx, req_type, target, reason, proof_data, ping_level=3, extra_data={"duration": seconds, "duration_str": duration}, appealable=allow_appeals)
+            await self.create_request(ctx, req_type, target, reason, proof_data, ping_level=3, extra_data={"duration": seconds}, appealable=allow_appeals)
 
     async def _process_ban(self, guild: discord.Guild, target: typing.Union[discord.Member, discord.User], moderator: typing.Union[discord.Member, discord.User], reason: str, proof: str, appealable: bool, temp_duration: int = None, automated: bool = False, ctx: commands.Context = None):
         try:
@@ -721,8 +878,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
             if is_currently_temp and not temp_duration:
                 warning_msg = f"⚠️ **Warning:** {target} is currently **temporarily banned**. Applying a permanent ban will overwrite their temporary ban duration."
             elif not is_currently_temp and temp_duration:
-                days_val = temp_duration // 86400 if temp_duration >= 86400 else f"{temp_duration}s"
-                warning_msg = f"⚠️ **Warning:** {target} is currently **permanently banned**. Applying a temporary ban will convert it into a {days_val} temporary ban."
+                warning_msg = f"⚠️ **Warning:** {target} is currently **permanently banned**. Applying a temporary ban will change the duration to {format_duration(temp_duration)}."
             else:
                 warning_msg = f"⚠️ **Warning:** {target} is already banned in this server. Do you want to update/override their existing ban entry?"
 
@@ -734,7 +890,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         await self._execute_ban_action(guild, target, moderator, reason, proof, appealable, temp_duration, automated)
         if ctx and not ban_entry:
             if temp_duration:
-                days_display = f"{temp_duration // 86400} days" if temp_duration >= 86400 else f"{temp_duration} seconds"
+                days_display = format_duration(temp_duration)
                 await ctx.send(f"⏳ Temporarily banned {target} for {days_display}.")
             else:
                 await ctx.send(f"🔨 Permanently banned {target}.")
@@ -755,10 +911,8 @@ class AdvancedMod(AppealsMixin, commands.Cog):
     @serialize_appeal_action
     async def _execute_ban_action(self, guild: discord.Guild, target: typing.Union[discord.Member, discord.User], moderator: typing.Union[discord.Member, discord.User], reason: str, proof: str, appealable: bool, temp_duration: int = None, automated: bool = False, is_override: bool = False):
         desc = f"**Reason:** {reason}"
-        days_val = None
         if temp_duration:
-            days_val = max(1, temp_duration // 86400)
-            desc = f"**Duration:** {temp_duration} Seconds\n" + desc
+            desc = f"**Duration:** {format_duration(temp_duration)}\n" + desc
             
         embed = discord.Embed(title=f"Banned from {guild.name}", description=desc, color=discord.Color.dark_red())
         
@@ -788,7 +942,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         
         log_prefix = "Override: " if is_override else ""
         log_type = f"{log_prefix}Auto-Ban" if automated else (f"{log_prefix}Tempban" if temp_duration else (f"{log_prefix}Ban" if appealable else f"{log_prefix}Strict Ban"))
-        await self.log_immediate_action(guild, log_type, target, moderator, reason, proof, duration_str=f"{temp_duration} seconds" if temp_duration else None, duration_seconds=temp_duration, appealable=appealable)
+        await self.log_immediate_action(guild, log_type, target, moderator, reason, proof, duration_seconds=temp_duration, appealable=appealable)
         if not appealable and not automated:
             await self.create_request(SimpleNamespace(guild=guild, author=moderator), "director review (strict ban)", target, reason, proof, ping_level=5, appealable=False)
 

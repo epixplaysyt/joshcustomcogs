@@ -57,7 +57,7 @@ async def prepare_proof_delivery(proof):
         port = parts.port
     except ValueError:
         return display, None
-    if parts.scheme == "https" and parts.hostname in CDN_HOSTS and port in {None, 443} and (image_url(proof) or parts.path.startswith("/attachments/")):
+    if parts.scheme == "https" and parts.hostname in CDN_HOSTS and port in {None, 443} and not parts.username and not parts.password and (image_url(proof) or parts.path.startswith("/attachments/")):
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
                 async with session.get(proof, allow_redirects=False) as response:
@@ -80,13 +80,15 @@ async def prepare_proof_delivery(proof):
     return display, None
 
 
-def add_proof_field(embed, proof, display, file):
-    embed.add_field(name="Proof / Evidence", value=display[:1024], inline=False)
-    if file and file.filename.lower().endswith(IMAGE_EXTENSIONS):
-        embed.set_image(url=f"attachment://{file.filename}")
-    else:
-        try:
-            if image_url(proof):
-                embed.set_image(url=proof)
-        except ValueError:
-            pass
+def add_proof_field(embed, display, attachment):
+    if display and display != "None Provided" and not attachment:
+        embed.add_field(name="Proof / Evidence", value=display[:1024], inline=False)
+
+
+def copy_proof_file(file):
+    if file is None:
+        return None
+    file.reset()
+    data = file.fp.read()
+    file.reset()
+    return discord.File(io.BytesIO(data), filename=file.filename, description=file.description)
