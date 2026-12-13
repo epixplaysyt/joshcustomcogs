@@ -194,21 +194,32 @@ async def test_cog_registers_and_removes_message_menu(make_cog):
 
 
 @pytest.mark.asyncio
-async def test_text_evidence_retains_full_message_and_metadata(make_cog):
+@pytest.mark.parametrize("long_message", [False, True])
+async def test_text_evidence_retains_full_message_and_metadata(make_cog, long_message):
     from AdvancedMod.evidence import add_proof_field, prepare_proof_delivery
     _, _, _, message, _ = context_menu_fixture(make_cog)
-    message.content = "Private text " * 180
+    message.content = "Private text\n```\n@everyone\n```\n" + ("More text " * 180 if long_message else "")
+    message.attachments = [Obj(filename="example.png")]
     proof = snapshot_message(message)
     display, file = await prepare_proof_delivery(proof)
     embed = discord.Embed()
     add_proof_field(embed, display, file)
-    assert "Author: Member" in embed.fields[0].value
-    assert "Channel: #chat" in embed.fields[0].value
-    assert "Sent:" in embed.fields[0].value
-    assert file.filename == "message-evidence.txt"
-    assert file.fp.read().decode().endswith(message.content)
+    value = embed.fields[0].value
+    assert value.startswith("```\nPrivate text\n")
+    assert value.count("```") == 2
+    assert value.index("@everyone") < value.index("\n```\nAuthor: Member")
+    assert "Channel: #chat" in value
+    assert "Sent:" in value
+    assert "Attachments: example.png" in value
+    assert len(value) <= 1024
+    if long_message:
+        assert value.endswith("Full text attached.")
+        assert file.filename == "message-evidence.txt"
+        assert file.fp.read().decode() == proof
+        file.close()
+    else:
+        assert file is None
     assert message.jump_url not in proof
-    file.close()
 
 
 @pytest.mark.asyncio

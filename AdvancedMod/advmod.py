@@ -20,7 +20,7 @@ from .punishment_menu import (
 )
 from .evidence import (
     prepare_proof_delivery, add_proof_field, format_proof_link, discord_link_path,
-    copy_proof_file, is_message_evidence, message_evidence_excerpt,
+    copy_proof_file, is_message_evidence, format_message_evidence,
 )
 
 
@@ -159,7 +159,7 @@ class DynamicRequestView(discord.ui.View):
 
         attachments = list(message.attachments)
         if attachments and is_message_evidence(proof):
-            display = message_evidence_excerpt(format_proof_link(proof), 1024, "\n… Full text attached.")
+            display = format_message_evidence(proof, 1024, full_text_attached=True)
             log_embed.add_field(name="Proof / Evidence", value=display, inline=False)
         elif not attachments:
             display, file = await prepare_proof_delivery(proof)
@@ -478,7 +478,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         channel = guild.get_channel(channel_id) if channel_id else None
         forward_channel = await self._forward_channel(guild)
         forward_file = None
-        evidence_reference = message_evidence_excerpt(format_proof_link(proof), 900) if is_message_evidence(proof) else proof
+        evidence_reference = format_message_evidence(proof, 900) if is_message_evidence(proof) else proof
         mirrored = None
         if channel or forward_channel:
             embed = discord.Embed(title=f"⚡ Mod Action: {action}", color=discord.Color.red(), timestamp=discord.utils.utcnow())

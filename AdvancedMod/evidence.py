@@ -21,21 +21,35 @@ def snapshot_message(message):
         f"{MESSAGE_EVIDENCE}Author: {author.display_name} (@{author.name}, ID {author.id})\n"
         f"Sent: {message.created_at:%Y-%m-%d %H:%M:%S UTC}\n"
         f"Channel: #{getattr(message.channel, 'name', 'unknown')} (ID {message.channel.id})\n"
-        f"Message ID: {message.id}\n\n{content}"
+        f"Message ID: {message.id}"
     )
     if message.attachments:
-        evidence += "\n\nAttachments: " + ", ".join(item.filename for item in message.attachments)
-    return evidence
+        evidence += "\nAttachments: " + ", ".join(item.filename for item in message.attachments)
+    return f"{evidence}\n\n{content}"
 
 
 def is_message_evidence(proof):
     return bool(proof and proof.startswith(MESSAGE_EVIDENCE))
 
 
-def message_evidence_excerpt(display, limit, note="…"):
-    if len(display) <= limit:
-        return display
-    return display[:limit - len(note)] + note
+def format_message_evidence(proof, limit=None, *, full_text_attached=False):
+    metadata, _, content = proof.removeprefix(MESSAGE_EVIDENCE).partition("\n\n")
+    metadata = discord.utils.escape_mentions(discord.utils.escape_markdown(metadata))
+    content = content.replace("``", "`\u200b`")
+    opening, closing = "```\n", "\n```\n"
+    fence_length = len(opening) + len(closing)
+    note = ""
+    if limit is not None and len(content) + len(metadata) + fence_length > limit:
+        if full_text_attached:
+            note = "\nFull text attached."
+        available = limit - fence_length - len(note)
+        metadata_limit = available // 2
+        if len(metadata) > metadata_limit:
+            metadata = metadata[:metadata_limit - 1] + "…"
+        content_limit = available - len(metadata)
+        if len(content) > content_limit:
+            content = content[:content_limit - 1] + "…"
+    return f"{opening}{content}{closing}{metadata}{note}"
 
 
 def image_url(proof):
@@ -64,7 +78,7 @@ def format_proof_link(proof):
     if not proof or proof == "None Provided":
         return "None Provided"
     if is_message_evidence(proof):
-        return discord.utils.escape_mentions(discord.utils.escape_markdown(proof))
+        return format_message_evidence(proof)
     try:
         parts = urlsplit(proof)
         parts.port
@@ -84,7 +98,7 @@ async def prepare_proof_delivery(proof):
         if len(display) <= 1024:
             return display, None
         file = discord.File(io.BytesIO(proof.encode("utf-8")), filename=MESSAGE_EVIDENCE_FILENAME)
-        excerpt = message_evidence_excerpt(display, 1024, "\n… Full text attached.")
+        excerpt = format_message_evidence(proof, 1024, full_text_attached=True)
         return excerpt, file
     try:
         parts = urlsplit(proof)
