@@ -303,6 +303,45 @@ async def test_queued_message_ban_approval_does_not_purge_history(make_cog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", ["tempban", "kick"])
+async def test_failed_approval_message_edit_cannot_repeat_punishment(make_cog, request_type):
+    from AdvancedMod.advmod import DynamicRequestView
+
+    cog, server, member, message, i = context_menu_fixture(make_cog)
+    cog._has_level_member = AsyncMock(return_value=True)
+    cog._dm_user = AsyncMock()
+    cog.offer_appeal = AsyncMock()
+    cog.log_immediate_action = AsyncMock()
+    server.fetch_ban = AsyncMock(return_value=None)
+    server.ban = AsyncMock()
+    member.kick = AsyncMock()
+    i.message.attachments = []
+    requests = cog.config.guild(server).active_requests
+    await requests.set({
+        "queued": dict(message_id=i.message.id, type=request_type, target=member.id, author=56,
+                       reason="Spam", proof=snapshot_message(message)),
+    })
+
+    async def fail_message_edit(**kwargs):
+        assert await requests() == {}
+        raise discord.Forbidden(Obj(status=403, reason="Forbidden"), "Missing permissions")
+
+    i.message.edit.side_effect = fail_message_edit
+    view = DynamicRequestView(cog)
+    await view.approve_button.callback(i)
+
+    i.followup.send.assert_awaited_once_with(
+        "Request approved, but Discord could not update the request message.", ephemeral=True,
+    )
+    await view.approve_button.callback(i)
+
+    punishment = server.ban if request_type == "tempban" else member.kick
+    punishment.assert_awaited_once()
+    i.message.edit.assert_awaited_once()
+    assert "already been processed" in i.response.send_message.call_args.args[0]
+
+
+@pytest.mark.asyncio
 async def test_warning_history_only_links_log_for_readers_and_hides_capture(make_cog):
     cog, server, member, message, i = context_menu_fixture(make_cog)
     cog._has_level_member = AsyncMock(return_value=True)
