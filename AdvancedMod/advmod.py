@@ -423,24 +423,14 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         finally:
             view.stop()
 
-    def _forwarded_action_embed(self, record):
-        embed = discord.Embed.from_dict(record["embed"])
-        details = record["details"] or "No reason provided."
-        embed.description = details
-        if len(details) > 4000:
-            source = record.get("jump_url")
-            suffix = f"\n… [Read all pages in the source log]({source})" if source else "\n… Additional details were shortened."
-            embed.description = details[:4096 - len(suffix)] + suffix
-        if record.get("editor"):
-            embed.add_field(name="Edited by", value=record["editor"], inline=False)
-        return embed
-
     async def edit_log_details(self, interaction, message, revision, details):
         async with self._log_lock:
             storage = self.log_record(interaction.guild.id, message.id)
             record = await storage.all()
             if not record or record.get("revision", 0) != revision:
                 return await interaction.followup.send("The log changed. Open Edit details again.", ephemeral=True)
+            if details == (record["details"] or "").strip():
+                return await interaction.followup.send("No changes were made.", ephemeral=True)
             record["details"] = details
             record["editor"] = f"{interaction.user.display_name} (`{interaction.user.id}`) · <t:{int(time.time())}:R>"
             record["revision"] = revision + 1
@@ -452,7 +442,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
             forward_channel = await self._forward_channel(interaction.guild)
             if forward_channel and record.get("forward_channel") == forward_channel.id:
                 try:
-                    mirrored = self._forwarded_action_embed(record)
+                    mirrored = render_log(record, forwarded=True)
                     self._add_log_source(mirrored, interaction.guild)
                     await forward_channel.get_partial_message(record["forward_message"]).edit(embed=mirrored)
                 except discord.HTTPException:
@@ -556,7 +546,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
             except Exception:
                 log.exception("Could not record the Red moderation case for guild %s.", guild.id)
         if forward_channel:
-            mirrored = await self._forward_log(guild, forward_channel, self._forwarded_action_embed(record), forward_file)
+            mirrored = await self._forward_log(guild, forward_channel, render_log(record, forwarded=True), forward_file)
             if mirrored and log_message:
                 record.update(forward_channel=forward_channel.id, forward_message=mirrored.id)
         if log_message:

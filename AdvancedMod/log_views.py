@@ -7,18 +7,33 @@ DETAILS_PER_PAGE = 1000
 PAGE_SUFFIX = re.compile(r"(?:^| · )Page (\d+)/\d+$")
 
 
-def render_log(record, page=0):
-    embed = discord.Embed.from_dict(record["embed"])
+def render_log(record, page=0, *, forwarded=False):
+    template = record["embed"]
+    fields = [
+        field.copy() for field in template.get("fields", ())
+        if field["name"] not in {"Reason", "Edited by", "Source server"}
+    ]
+    embed = discord.Embed.from_dict({**template, "fields": fields})
     details = record["details"] or "No reason provided."
-    total = (len(details) + DETAILS_PER_PAGE - 1) // DETAILS_PER_PAGE
-    page = max(0, min(page, total - 1))
-    start = page * DETAILS_PER_PAGE
-    embed.insert_field_at(2, name="Reason", value=details[start:start + DETAILS_PER_PAGE], inline=False)
+    revision = record.get("revision", 0)
+    label = f"Reason (Edit #{revision})" if revision else "Reason"
+    if forwarded:
+        description = f"**{label}**\n{details}"
+        if len(description) > 4096:
+            source = record.get("jump_url")
+            suffix = f"\n… [Read all pages in the source log]({source})" if source else "\n… Additional details were shortened."
+            description = description[:4096 - len(suffix)] + suffix
+        embed.description = description
+    else:
+        total = (len(details) + DETAILS_PER_PAGE - 1) // DETAILS_PER_PAGE
+        page = max(0, min(page, total - 1))
+        start = page * DETAILS_PER_PAGE
+        embed.insert_field_at(2, name=label, value=details[start:start + DETAILS_PER_PAGE], inline=False)
+        if total > 1:
+            footer = embed.footer.text
+            embed.set_footer(text=f"{footer} · Page {page + 1}/{total}" if footer else f"Page {page + 1}/{total}")
     if record.get("editor"):
         embed.add_field(name="Edited by", value=record["editor"], inline=False)
-    if total > 1:
-        footer = embed.footer.text
-        embed.set_footer(text=f"{footer} · Page {page + 1}/{total}" if footer else f"Page {page + 1}/{total}")
     return embed
 
 
