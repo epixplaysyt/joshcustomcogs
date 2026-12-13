@@ -50,3 +50,17 @@ The source server retains its regular logs, case numbers, approval requests and 
 
 
 New action logs in the source server include **Add evidence** and **Edit details** for Class I and higher. The evidence form accepts a Discord upload or a link and posts it as a reply to the original log. Edit details changes the displayed reason, records the latest editor and edit time, and updates the forwarded copy when available. The underlying punishment and its Red case reason stay as recorded. Long reasons use **Previous** and **Next**. The buttons work after reload, and the existing `addevidence` command also works on older logs.
+
+Apply a punishment from a message
+---------------------------------
+
+Right-click a user's message and choose **Apps → Apply Punishment**. On mobile, long-press the message to open its menu. Choose Warn, Timeout, Kick, or Ban, enter a reason, and submit. Timeouts and bans offer duration presets and custom durations. The moderation log captures the selected message as text with its author, time, channel, and attachment names. Long captures include the full text in a text file. Moderators with Manage Messages can choose to delete the message after the action or approval request has logged its evidence. The bot also needs Manage Messages.
+
+The menu uses the same staff tiers, role hierarchy, approval requirements, and appeal settings as the moderation commands. Class I can warn, timeout, and request kicks. Ban requests require Class II, with Class III approval. Managers can disable ban appeals.
+
+Enable the message command with `[p]slash enable "Apply Punishment" message`, then run `[p]slash sync`.
+
+
+Replacing an active timeout or ban opens a confirmation with the original moderator, reason, and expiry when available. AdvancedMod uses its records first, then Discord audit logs when the bot has View Audit Log. The prefix commands send these prompts by DM. Slash commands, the message menu, and ban approvals show them privately in Discord. Automated warning escalation leaves active timeouts and bans in place.
+
+If a warning was recorded for the same user in the last minute, the command shows the previous moderator and reason. Choose **Warn anyway** to confirm a separate warning. Prefix commands send the review privately by DM.

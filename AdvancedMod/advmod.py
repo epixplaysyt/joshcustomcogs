@@ -14,47 +14,29 @@ from .durations import format_duration, parse_duration
 from .appeals import AppealsMixin, AppealEntryView, AppealReviewView, serialize_appeal_action
 
 from .log_views import DETAILS_PER_PAGE, LogView, render_log
-from .evidence import prepare_proof_delivery, add_proof_field, format_proof_link, discord_link_path, copy_proof_file
+from .overrides import PunishmentChanged, PunishmentConfirmView
+from .punishment_menu import (
+    ACTION_LEVELS, PunishmentContext, PunishmentMenu, can_delete_message, delete_evidence_message,
+)
+from .evidence import (
+    prepare_proof_delivery, add_proof_field, format_proof_link, discord_link_path,
+    copy_proof_file, is_message_evidence, message_evidence_excerpt,
+)
 
 
 log = logging.getLogger("red.joshcustomcogs.AdvancedMod")
 
 
-class BanConflictView(discord.ui.View):
-    def __init__(self, cog, target: typing.Union[discord.Member, discord.User], moderator: typing.Union[discord.Member, discord.User], new_action_type: str, reason: str, proof: str, temp_duration: int = None, appealable: bool = True):
-        super().__init__(timeout=60)
-        self.cog = cog
-        self.target = target
-        self.moderator = moderator
-        self.new_action_type = new_action_type
-        self.reason = reason
-        self.proof = proof
-        self.temp_duration = temp_duration
-        self.appealable = appealable
+UNCHECKED = object()
 
-    @discord.ui.button(label="Confirm & Override Ban", style=discord.ButtonStyle.danger)
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.moderator.id:
-            return await interaction.response.send_message("❌ You are not authorized to confirm this action.", ephemeral=True)
-            
-        await interaction.response.defer()
-        
-        if self.new_action_type == "tempban":
-            await self.cog._execute_ban_action(interaction.guild, self.target, self.moderator, self.reason, self.proof, appealable=self.appealable, temp_duration=self.temp_duration, is_override=True)
-            await interaction.followup.send(f"✅ Adjusted ban for **{self.target}** to a Temporary Ban ({format_duration(self.temp_duration)}).")
-        else:
-            await self.cog._execute_ban_action(interaction.guild, self.target, self.moderator, self.reason, self.proof, appealable=self.appealable, temp_duration=None, is_override=True)
-            await interaction.followup.send(f"✅ Adjusted ban for **{self.target}** to a Permanent Ban.")
-            
-        self.stop()
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.moderator.id:
-            return await interaction.response.send_message("❌ You are not authorized to perform this action.", ephemeral=True)
-            
-        await interaction.response.send_message("Action canceled. No changes made to the user's ban status.", ephemeral=True)
-        self.stop()
+def active_timeout(member):
+    until = member.timed_out_until
+    return until if until and until > discord.utils.utcnow() else None
+
+
+def ban_signature(entry):
+    return (entry.reason,) if entry else None
 
 
 class DynamicRequestView(discord.ui.View):
@@ -90,33 +72,75 @@ class DynamicRequestView(discord.ui.View):
             if not await self.cog._has_level_member(guild, interaction.user, 3):
                 return await interaction.response.send_message("❌ Hierarchy Denied: You must be Class III+ to approve a ban request.", ephemeral=True)
 
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
         target_id = req["target"]
         target = guild.get_member(target_id) or await self.cog.bot.fetch_user(target_id)
         reason = f"Request {req_id} approved by {interaction.user} | Original: {req['reason']}"
-        proof = interaction.message.attachments[0].url if interaction.message.attachments else req["proof"]
+        proof = req["proof"]
+        if interaction.message.attachments and not is_message_evidence(proof):
+            proof = interaction.message.attachments[0].url
         appealable = req.get("appealable", True)
+        ban_request = "ban" in req_type and "review" not in req_type
+        previous = await self.cog._get_active_ban(guild, target) if ban_request else None
+        duration = req.get("duration")
 
-        if "review" in req_type:
-            pass
-        elif "kick" in req_type:
-            if isinstance(target, discord.Member):
-                dm_embed = discord.Embed(title=f"Kicked from {guild.name}", description=f"**Reason:** {reason}", color=discord.Color.red())
-                await self.cog._dm_user(target, dm_embed, tag_user=True)
-                await self.cog._execute_kick(guild, target, interaction.user, reason, appealable)
-            await self.cog.log_immediate_action(guild, "Kick", target, interaction.user, reason, proof, appealable=appealable)
-        elif "ban" in req_type:
-            duration = req.get("duration", None)
-            await self.cog._process_ban(guild, target, interaction.user, reason, proof, appealable=appealable, temp_duration=duration)
+        async def apply(moderator, respond):
+            async with self.cog._request_review_lock:
+                group = self.cog.config.guild(guild).active_requests
+                if (await group()).get(req_id) != req:
+                    return await respond("This request has already been processed.")
+                if "review" not in req_type:
+                    allowed, error = await self.cog._is_allowed_to_moderate(
+                        SimpleNamespace(guild=guild, author=moderator), target
+                    )
+                    if not allowed:
+                        return await respond(error)
+                if ban_request:
+                    await self.cog._execute_ban_action(
+                        guild, target, moderator, reason, proof, appealable, duration,
+                        is_override=previous is not None, expected_ban=previous,
+                    )
+                elif "kick" in req_type and "review" not in req_type:
+                    if not isinstance(target, discord.Member):
+                        return await respond("This user is no longer a member of the server.")
+                    dm_embed = discord.Embed(
+                        title=f"Kicked from {guild.name}", description=f"**Reason:** {reason}", color=discord.Color.red()
+                    )
+                    await self.cog._dm_user(target, dm_embed, tag_user=True)
+                    await self.cog._execute_kick(guild, target, moderator, reason, appealable)
+                    await self.cog.log_immediate_action(guild, "Kick", target, moderator, reason, proof, appealable=appealable)
 
+                await self._mark_approved(interaction.message, req, target, moderator, reason, proof)
+                async with group() as data:
+                    data.pop(req_id, None)
+            await respond("Request approved.")
+
+        if previous:
+            ctx = SimpleNamespace(guild=guild, author=interaction.user, interaction=interaction, send=interaction.followup.send)
+            return await self.cog._prompt_override(ctx, target, "ban", previous, duration, apply, appealable=appealable)
+
+        async def respond(content):
+            await interaction.followup.send(content, ephemeral=True)
+
+        try:
+            await apply(interaction.user, respond)
+        except PunishmentChanged:
+            await respond("The active ban changed. Open this request again to review it.")
+        except discord.HTTPException:
+            await respond("Discord could not complete the request. Check the current punishment and bot permissions.")
+
+    async def _mark_approved(self, message, req, target, moderator, reason, proof):
+        req_type = req["type"]
+        target_id = target.id
+        appealable = req.get("appealable", True)
         disabled_view = discord.ui.View(timeout=None)
         disabled_view.add_item(discord.ui.Button(label="Approved", style=discord.ButtonStyle.green, disabled=True))
 
         log_embed = discord.Embed(title=f"✅ Mod Action: {req_type.title()} (Approved)", color=discord.Color.green(), timestamp=datetime.datetime.now(datetime.timezone.utc))
         log_embed.add_field(name="Target", value=f"{target.mention if hasattr(target, 'mention') else 'Unknown'} ({target_id})", inline=False)
         log_embed.add_field(name="Requested By", value=f"<@{req['author']}>", inline=True)
-        log_embed.add_field(name="Approved By", value=interaction.user.mention, inline=True)
+        log_embed.add_field(name="Approved By", value=moderator.mention, inline=True)
         log_embed.add_field(name="Reason", value=reason[:1024], inline=False)
         log_embed.add_field(name="Appealable", value="Yes" if appealable else "No", inline=True)
         if "duration" in req:
@@ -124,16 +148,16 @@ class DynamicRequestView(discord.ui.View):
         elif req.get("duration_str"):
             log_embed.add_field(name="Duration", value=req["duration_str"], inline=True)
 
-        attachments = list(interaction.message.attachments)
-        if not attachments:
+        attachments = list(message.attachments)
+        if attachments and is_message_evidence(proof):
+            display = message_evidence_excerpt(format_proof_link(proof), 1024, "\n… Full text attached.")
+            log_embed.add_field(name="Proof / Evidence", value=display, inline=False)
+        elif not attachments:
             display, file = await prepare_proof_delivery(proof)
             add_proof_field(log_embed, display, file)
             if file:
                 attachments.append(file)
-        await interaction.message.edit(content=None, embed=log_embed, view=disabled_view, attachments=attachments)
-
-        async with self.cog.config.guild(guild).active_requests() as data:
-            if req_id in data: del data[req_id]
+        await message.edit(content=None, embed=log_embed, view=disabled_view, attachments=attachments)
 
     @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger, custom_id="advmod:deny")
     async def deny_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -143,30 +167,31 @@ class DynamicRequestView(discord.ui.View):
         if not await self.cog._has_level_member(guild, interaction.user, 2):
             return await interaction.response.send_message("❌ Hierarchy Denied: You must be Class II+ to deny requests.", ephemeral=True)
             
-        active_reqs = await self.cog.config.guild(guild).active_requests()
-        req_id = None
-        for r_id, data in active_reqs.items():
-            if data["message_id"] == interaction.message.id:
-                req_id = r_id
-                break
+        async with self.cog._request_review_lock:
+            active_reqs = await self.cog.config.guild(guild).active_requests()
+            req_id = None
+            for r_id, data in active_reqs.items():
+                if data["message_id"] == interaction.message.id:
+                    req_id = r_id
+                    break
                 
-        if not req_id:
-            return await interaction.response.send_message("This request has already been processed.", ephemeral=True)
+            if not req_id:
+                return await interaction.response.send_message("This request has already been processed.", ephemeral=True)
 
-        req = active_reqs[req_id]
+            req = active_reqs[req_id]
         
-        disabled_view = discord.ui.View(timeout=None)
-        disabled_view.add_item(discord.ui.Button(label="Denied", style=discord.ButtonStyle.danger, disabled=True))
+            disabled_view = discord.ui.View(timeout=None)
+            disabled_view.add_item(discord.ui.Button(label="Denied", style=discord.ButtonStyle.danger, disabled=True))
 
-        deny_embed = discord.Embed(title=f"❌ Mod Request: {req['type'].title()} (Denied)", color=discord.Color.greyple(), timestamp=datetime.datetime.now(datetime.timezone.utc))
-        deny_embed.add_field(name="Target ID", value=str(req['target']), inline=False)
-        deny_embed.add_field(name="Requested By", value=f"<@{req['author']}>", inline=True)
-        deny_embed.add_field(name="Denied By", value=interaction.user.mention, inline=True)
+            deny_embed = discord.Embed(title=f"❌ Mod Request: {req['type'].title()} (Denied)", color=discord.Color.greyple(), timestamp=datetime.datetime.now(datetime.timezone.utc))
+            deny_embed.add_field(name="Target ID", value=str(req['target']), inline=False)
+            deny_embed.add_field(name="Requested By", value=f"<@{req['author']}>", inline=True)
+            deny_embed.add_field(name="Denied By", value=interaction.user.mention, inline=True)
         
-        await interaction.response.edit_message(content=None, embed=deny_embed, view=disabled_view)
+            await interaction.response.edit_message(content=None, embed=deny_embed, view=disabled_view)
 
-        async with self.cog.config.guild(guild).active_requests() as data:
-            if req_id in data: del data[req_id]
+            async with self.cog.config.guild(guild).active_requests() as data:
+                if req_id in data: del data[req_id]
 
 
 class AdvancedMod(AppealsMixin, commands.Cog):
@@ -198,11 +223,16 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         self.config.register_member(**default_member)
         self.config.init_custom("ACTION_LOG", 2)
         self._log_lock = asyncio.Lock()
+        self._request_review_lock = asyncio.Lock()
         self._action_log_view = None
+        self._punishment_menu = app_commands.ContextMenu(
+            name="Apply Punishment", callback=self.open_punishment_menu
+        )
         self.init_appeals()
         self.appeal_notifier.start()
 
     async def cog_load(self):
+        self.bot.tree.add_command(self._punishment_menu)
         self.bot.add_view(DynamicRequestView(self))
         self._action_log_view = LogView(self)
         self.bot.add_view(self._action_log_view)
@@ -211,8 +241,73 @@ class AdvancedMod(AppealsMixin, commands.Cog):
 
     def cog_unload(self):
         self.appeal_notifier.cancel()
+        self.bot.tree.remove_command(self._punishment_menu.name, type=self._punishment_menu.type)
         if self._action_log_view is not None:
             self._action_log_view.stop()
+
+    @app_commands.guild_only()
+    async def open_punishment_menu(self, interaction: discord.Interaction, message: discord.Message):
+        guild = interaction.guild
+        if guild is None or message.guild != guild:
+            return await interaction.response.send_message("Use this action on a message in this server.", ephemeral=True)
+        if await self.bot.cog_disabled_in_guild(self, guild) or not await self._has_level_member(guild, interaction.user, 1):
+            return await interaction.response.send_message("You do not have permission to apply punishments.", ephemeral=True)
+        if message.webhook_id or message.author.bot or message.is_system():
+            return await interaction.response.send_message("Select a message sent by a user.", ephemeral=True)
+
+        target = guild.get_member(message.author.id) or message.author
+        moderator_context = SimpleNamespace(guild=guild, author=interaction.user)
+        allowed, error = await self._is_allowed_to_moderate(moderator_context, target)
+        if not allowed:
+            return await interaction.response.send_message(error, ephemeral=True)
+
+        class_two = await self._has_level_member(guild, interaction.user, 2)
+        actions = [
+            action for action, level in ACTION_LEVELS.items()
+            if (level == 1 or class_two) and getattr(self, action).is_enabled(guild)
+        ]
+        if not actions:
+            return await interaction.response.send_message("No punishment commands are enabled here.", ephemeral=True)
+        can_disable_ban_appeals = "ban" in actions and await self._has_level_member(guild, interaction.user, 4)
+        view = PunishmentMenu(self, interaction.user.id, message, actions, can_disable_ban_appeals, can_delete_message(interaction))
+        await interaction.response.send_message(
+            f"Choose a punishment for {target.mention}. The selected message will be saved as text evidence.",
+            view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def apply_message_punishment(self, interaction, message, action, options, *, proof, delete_selected=False):
+        guild = interaction.guild
+        command = getattr(self, action) if action in ACTION_LEVELS else None
+        if (
+            guild is None or message.guild != guild or interaction.channel_id != message.channel.id
+            or command is None or not command.is_enabled(guild)
+            or self.bot.get_cog(self.qualified_name) is not self
+        ):
+            return await interaction.followup.send("This punishment menu is no longer available.", ephemeral=True)
+
+        ctx = PunishmentContext(self.bot, interaction, message, command, delete_selected=delete_selected)
+        if delete_selected and not can_delete_message(interaction):
+            return await ctx.send("Deleting the selected message requires Manage Messages for both you and the bot.")
+        try:
+            if (
+                not await self._has_level(ctx, ACTION_LEVELS[action])
+                or not await command.can_run(ctx, check_all_parents=True)
+            ):
+                return await ctx.send("You do not have permission to use this punishment.")
+            try:
+                target = await guild.fetch_member(message.author.id)
+            except discord.NotFound:
+                if action in {"timeout", "kick"}:
+                    return await ctx.send("This user is no longer a member of the server.")
+                target = await self.bot.fetch_user(message.author.id)
+            saved = await ctx.invoke(command, target, proof_link=proof, **options)
+            if delete_selected and isinstance(saved, bool):
+                await delete_evidence_message(interaction, message, saved)
+        except commands.CommandError:
+            await ctx.send("You do not have permission to use this punishment.")
+        except discord.HTTPException:
+            log.warning("Discord rejected a message punishment in server %s.", guild.id, exc_info=True)
+            await ctx.send("Discord could not complete the action. Check the moderation log and the bot's permissions.")
 
     async def _has_level_member(self, guild: discord.Guild, member: discord.Member, level: int) -> bool:
         if member.guild_permissions.administrator:
@@ -368,7 +463,8 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         channel = guild.get_channel(channel_id) if channel_id else None
         forward_channel = await self._forward_channel(guild)
         forward_file = None
-        evidence_reference = proof
+        evidence_reference = message_evidence_excerpt(format_proof_link(proof), 900) if is_message_evidence(proof) else proof
+        mirrored = None
         if channel or forward_channel:
             embed = discord.Embed(title=f"⚡ Mod Action: {action}", color=discord.Color.red(), timestamp=discord.utils.utcnow())
             embed.add_field(name="Target", value=f"{target.mention} ({target.id})", inline=False)
@@ -394,7 +490,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
                 try:
                     log_message = await channel.send(embed=render_log(record), **({"file": file} if file else {}))
                     record["jump_url"] = log_message.jump_url
-                    if file:
+                    if file and not is_message_evidence(proof):
                         evidence_reference = log_message.jump_url
                 except discord.HTTPException:
                     log.warning("Could not post the moderation log in channel %s.", channel_id, exc_info=True)
@@ -454,6 +550,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
                 await self._render_action_log(log_message, record)
             except discord.HTTPException:
                 log.warning("Could not add controls to moderation log %s.", log_message.id, exc_info=True)
+        return bool(log_message or mirrored)
 
     @commands.hybrid_command(name="addevidence", description="[Class I+] Add evidence to a case number or moderation log link/ID.")
     @commands.guild_only()
@@ -587,6 +684,7 @@ class AdvancedMod(AppealsMixin, commands.Cog):
 
         async with self.config.guild(ctx.guild).active_requests() as reqs:
             reqs[req_id] = base_payload
+        return msg
 
     async def _process_warning_escalation(self, ctx: commands.Context, target: typing.Union[discord.Member, discord.User]):
         warns = await self.config.member_from_ids(ctx.guild.id, target.id).warnings()
@@ -603,7 +701,10 @@ class AdvancedMod(AppealsMixin, commands.Cog):
 
         if action == "timeout" and isinstance(target, discord.Member):
             time_delta = datetime.timedelta(minutes=duration)
-            await self._execute_timeout(ctx.guild, target, ctx.guild.me, reason, time_delta)
+            try:
+                await self._execute_timeout(ctx.guild, target, ctx.guild.me, reason, time_delta, expected_until=None)
+            except PunishmentChanged:
+                return
             dm_embed = discord.Embed(title=f"Automated Timeout: {ctx.guild.name}", description=f"You have been timed out for {duration} minutes.\n**Reason:** {reason}", color=discord.Color.orange())
             await self._dm_user(target, dm_embed, tag_user=True)
             await self.log_immediate_action(ctx.guild, f"Auto-Timeout", target, ctx.guild.me, reason, proof, duration_minutes=duration, appealable=True)
@@ -721,20 +822,56 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         proof_data = self._get_proof(proof_link, attachment)
         if proof_data == "None Provided": return await ctx.send("❌ You must provide visual proof attributes (a link or file upload).", ephemeral=True)
         
-        warning_id = uuid.uuid4().hex
-        async with self.config.member_from_ids(ctx.guild.id, target.id).warnings() as warns:
-            warns.append({"id": warning_id, "reason": reason, "proof": proof_data, "mod": ctx.author.id, "time": time.time()})
-            total_warns = len(warns)
+        async def apply(moderator, respond, *, confirmed=None):
+            warning_id = uuid.uuid4().hex
+            async with self.config.member_from_ids(ctx.guild.id, target.id).warnings() as warns:
+                now = time.time()
+                recent = max(warns, key=lambda warning: warning["time"], default=None)
+                if recent and now - recent["time"] < 60 and recent != confirmed:
+                    if confirmed is not None:
+                        raise PunishmentChanged
+                    return recent
+                warns.append({"id": warning_id, "reason": reason, "proof": proof_data, "mod": moderator.id, "time": now})
+                total = len(warns)
 
-        await ctx.send(f"⚠️ {target.mention} has been logged for warning #{total_warns}.")
+            await respond(f"{target.mention} has been logged for warning #{total}.")
+            embed = discord.Embed(
+                title=f"Warning received in {ctx.guild.name}",
+                description=f"**Reason:** {reason}\nTotal Server Infractions: {total}\nUse the appeal form sent separately to request a review.",
+                color=discord.Color.gold(),
+            )
+            await self._dm_user(target, embed, tag_user=True)
+            punishment_id = await self.record_punishment(ctx.guild, target, "warning", moderator, reason, warning_id=warning_id)
+            await self.offer_appeal(ctx.guild, target, punishment_id)
+            saved = await self.log_immediate_action(ctx.guild, f"Warn (#{total})", target, moderator, reason, proof_data)
+            await self._process_warning_escalation(ctx, target)
+            return saved
 
-        embed = discord.Embed(title=f"Warning received in {ctx.guild.name}", description=f"**Reason:** {reason}\nTotal Server Infractions: {total_warns}\nUse the appeal form sent separately to request a review.", color=discord.Color.gold())
-        await self._dm_user(target, embed, tag_user=True)
-        
-        punishment_id = await self.record_punishment(ctx.guild, target, "warning", ctx.author, reason, warning_id=warning_id)
-        await self.offer_appeal(ctx.guild, target, punishment_id)
-        await self.log_immediate_action(ctx.guild, f"Warn (#{total_warns})", target, ctx.author, reason, proof_data, appealable=True)
-        await self._process_warning_escalation(ctx, target)
+        recent = await apply(ctx.author, ctx.send)
+        if not isinstance(recent, dict):
+            return recent
+
+        prompt = discord.Embed(
+            title="A warning was issued in the last minute",
+            description=f"{target.mention} was warned <t:{int(recent['time'])}:R>. Check whether another warning is needed.",
+            color=discord.Color.orange(),
+        )
+        moderator_id = recent.get("mod")
+        if moderator_id:
+            prompt.add_field(name="Warned by", value=f"<@{moderator_id}> (`{moderator_id}`)", inline=False)
+        prompt.add_field(
+            name="Recent reason",
+            value=discord.utils.escape_mentions(recent.get("reason") or "Unavailable")[:1024],
+            inline=False,
+        )
+
+        async def confirm(moderator, respond):
+            return await apply(moderator, respond, confirmed=recent)
+
+        await self._prompt_punishment(
+            ctx, target, "warn", 1, prompt, confirm, label="Warn anyway",
+            changed_message="Another warning was issued. Open the warning command again to review it.",
+        )
 
     @commands.hybrid_command(name="warnings", description="[Class I+] View warning history by user mention or ID.")
     @commands.guild_only()
@@ -753,8 +890,14 @@ class AdvancedMod(AppealsMixin, commands.Cog):
             timestamp = f"<t:{int(w['time'])}:F>"
             value = f"**Reason:** {w['reason']}\n**Moderator:** <@{w['mod']}>\n**Date:** {timestamp}"
             if w['proof'] != "None Provided":
-                value += f"\n**Proof Evidence:** {format_proof_link(w['proof'])}"
-            embed.add_field(name=f"Warning #{idx}", value=value, inline=False)
+                proof = format_proof_link(w["proof"])
+                if is_message_evidence(w["proof"]):
+                    proof = message_evidence_excerpt(proof, 300)
+                value += f"\n**Proof Evidence:** {proof}"
+            if len(embed.fields) >= 25 or len(embed) + len(value[:1024]) + 20 > 6000:
+                await ctx.send(embed=embed)
+                embed = discord.Embed(title=f"Infraction History: {target.display_name}", color=discord.Color.gold())
+            embed.add_field(name=f"Warning #{idx}", value=value[:1024], inline=False)
             
         await ctx.send(embed=embed)
 
@@ -796,17 +939,35 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         
         if not 0 < minutes <= 40320:
             return await ctx.send("Timeouts must be between 1 minute and 28 days.", ephemeral=True)
-        await ctx.send(f"🔇 Timed out {target.mention} for {minutes}m.")
-        
-        await self._execute_timeout(ctx.guild, target, ctx.author, reason, datetime.timedelta(minutes=minutes))
-        appealable = True
-        appeal_desc = f"Duration: {minutes} minutes\n**Reason:** {reason}"
-        if not appealable:
-            appeal_desc += "\n*Timeouts under 6 hours do not have appeals unless a complaint ticket is opened.*"
-            
-        embed = discord.Embed(title=f"Timed Out in {ctx.guild.name}", description=appeal_desc, color=discord.Color.orange())
-        await self._dm_user(target, embed, tag_user=True)
-        await self.log_immediate_action(ctx.guild, "Timeout", target, ctx.author, reason, proof_data, duration_minutes=minutes, appealable=appealable)
+        if getattr(ctx, "interaction", None):
+            await ctx.defer(ephemeral=True)
+        previous = active_timeout(target)
+        seconds = minutes * 60
+
+        async def apply(moderator, respond):
+            await self._execute_timeout(
+                ctx.guild, target, moderator, reason, datetime.timedelta(seconds=seconds),
+                expected_until=previous,
+            )
+            await respond(f"Timed out {target.mention} for {format_duration(seconds)}.")
+            embed = discord.Embed(
+                title=f"Timed Out in {ctx.guild.name}",
+                description=f"**Duration:** {format_duration(seconds)}\n**Reason:** {reason}",
+                color=discord.Color.orange(),
+            )
+            await self._dm_user(target, embed, tag_user=True)
+            action = "Override: Timeout" if previous else "Timeout"
+            return await self.log_immediate_action(
+                ctx.guild, action, target, moderator, reason, proof_data, duration_minutes=minutes
+            )
+
+        if previous:
+            await self._prompt_override(ctx, target, "timeout", previous, seconds, apply)
+            return
+        try:
+            return await apply(ctx.author, ctx.send)
+        except PunishmentChanged:
+            await ctx.send("The active timeout changed. Run the command again to review it.", ephemeral=True)
 
     @commands.hybrid_command(name="kick", description="[Class I+] Remove a member by mention or ID.")
     @commands.guild_only()
@@ -822,17 +983,21 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         if proof_data == "None Provided": return await ctx.send("❌ Proof metadata missing.", ephemeral=True)
 
         if await self._has_level(ctx, 2):
-            await ctx.send(f"👢 Removed {target.mention} from the server.")
             desc = f"**Reason:** {reason}"
             if not allow_appeals:
                 desc += "\n*This punishment is marked unappealable.*"
             embed = discord.Embed(title=f"Kicked from {ctx.guild.name}", description=desc, color=discord.Color.red())
             await self._dm_user(target, embed, tag_user=True)
             await self._execute_kick(ctx.guild, target, ctx.author, reason, allow_appeals)
-            await self.log_immediate_action(ctx.guild, "Kick", target, ctx.author, reason, proof_data, appealable=allow_appeals)
+            await ctx.send(f"👢 Removed {target.mention} from the server.")
+            return await self.log_immediate_action(ctx.guild, "Kick", target, ctx.author, reason, proof_data, appealable=allow_appeals)
         else:
-            await ctx.send(f"⏳ Verification request for kick sent to Class II+ moderators.")
-            await self.create_request(ctx, "kick", target, reason, proof_data, ping_level=2, appealable=allow_appeals)
+            request = await self.create_request(ctx, "kick", target, reason, proof_data, ping_level=2, appealable=allow_appeals)
+            if request:
+                await ctx.send("Kick request sent to Class II+ moderators.")
+                return True
+            else:
+                await ctx.send("Set a moderation log channel before submitting kick requests.", ephemeral=True)
 
     @commands.hybrid_command(name="ban", description="[Class II+] Ban or temporarily ban a user with suggested or custom durations.")
     @commands.guild_only()
@@ -856,47 +1021,153 @@ class AdvancedMod(AppealsMixin, commands.Cog):
             await ctx.defer(ephemeral=True)
 
         if await self._has_level(ctx, 3):
-            await self._process_ban(ctx.guild, target, ctx.author, reason, proof_data, appealable=allow_appeals, temp_duration=seconds, ctx=ctx)
+            return await self._process_ban(ctx.guild, target, ctx.author, reason, proof_data, appealable=allow_appeals, temp_duration=seconds, ctx=ctx)
         else:
             req_type = "tempban" if seconds else "permban"
-            await ctx.send(f"⏳ Verification request for ban sent to Class III+ moderators.")
-            await self.create_request(ctx, req_type, target, reason, proof_data, ping_level=3, extra_data={"duration": seconds}, appealable=allow_appeals)
+            request = await self.create_request(ctx, req_type, target, reason, proof_data, ping_level=3, extra_data={"duration": seconds}, appealable=allow_appeals)
+            if request:
+                await ctx.send("Ban request sent to Class III+ moderators.")
+                return True
+            else:
+                await ctx.send("Set a moderation log channel before submitting ban requests.", ephemeral=True)
 
-    async def _process_ban(self, guild: discord.Guild, target: typing.Union[discord.Member, discord.User], moderator: typing.Union[discord.Member, discord.User], reason: str, proof: str, appealable: bool, temp_duration: int = None, automated: bool = False, ctx: commands.Context = None):
+    async def _get_active_ban(self, guild, target):
         try:
-            ban_entry = await guild.fetch_ban(target)
+            return await guild.fetch_ban(target)
         except discord.NotFound:
-            ban_entry = None
+            return None
 
-        if ban_entry:
-            pending_appeals = await self.config.guild(guild).pending_appeals()
-            existing_appeal = next((a for a in pending_appeals if a["user_id"] == target.id), None)
-            
-            is_currently_temp = existing_appeal and existing_appeal.get("hold_seconds", 0) != 0
-            new_action = "tempban" if temp_duration else "permban"
+    async def _override_details(self, guild, target, kind, previous):
+        records = await self.config.guild(guild).punishment_records()
+        matches = [
+            (record_id, record) for record_id, record in records.items()
+            if record["user_id"] == target.id and record["kind"] == kind and record["status"] == "active"
+            and (
+                (kind == "ban" and previous.reason and previous.reason == record.get("ban_reason"))
+                or (kind == "timeout" and abs(record.get("until", 0) - previous.timestamp()) < 2)
+            )
+        ]
+        expiry = discord.utils.format_dt(previous, "F") if kind == "timeout" else "Unavailable"
+        if matches:
+            record_id, record = max(matches, key=lambda item: item[1]["created_at"])
+            if kind == "ban":
+                expiry = "Permanent"
+                holds = await self.config.guild(guild).pending_appeals()
+                hold = next((entry for entry in holds if entry.get("punishment_id") == record_id), None)
+                if hold and hold.get("hold_seconds"):
+                    expiry = f"<t:{int(hold['timestamp'] + hold['hold_seconds'])}:F>"
+            return f"<@{record['moderator_id']}> (`{record['moderator_id']}`)", record["reason"], expiry
 
-            if is_currently_temp and not temp_duration:
-                warning_msg = f"⚠️ **Warning:** {target} is currently **temporarily banned**. Applying a permanent ban will overwrite their temporary ban duration."
-            elif not is_currently_temp and temp_duration:
-                warning_msg = f"⚠️ **Warning:** {target} is currently **permanently banned**. Applying a temporary ban will change the duration to {format_duration(temp_duration)}."
+        reason = (previous.reason if kind == "ban" else None) or "Unavailable"
+        if guild.me and guild.me.guild_permissions.view_audit_log:
+            event = discord.AuditLogAction.ban if kind == "ban" else discord.AuditLogAction.member_update
+            try:
+                async for entry in guild.audit_logs(limit=50, action=event):
+                    if getattr(entry.target, "id", None) != target.id:
+                        continue
+                    if kind == "ban" and entry.reason != previous.reason:
+                        continue
+                    if kind == "timeout":
+                        until = getattr(entry.after, "timed_out_until", None)
+                        if until is None or abs((until - previous).total_seconds()) >= 2:
+                            continue
+                    moderator_id = getattr(entry.user, "id", None)
+                    moderator = f"<@{moderator_id}> (`{moderator_id}`)" if moderator_id else "Unavailable"
+                    return moderator, entry.reason or reason, expiry
+            except discord.HTTPException:
+                pass
+        return "Unavailable", reason, expiry
+
+    async def _prompt_override(self, ctx, target, kind, previous, seconds, apply, *, appealable=True):
+        moderator, reason, expiry = await self._override_details(ctx.guild, target, kind, previous)
+        embed = discord.Embed(
+            title=f"Replace active {kind}?",
+            description=f"An active {kind} already exists for {target.mention}. Confirm to replace its duration and reason.",
+            color=discord.Color.orange(),
+        )
+        embed.add_field(name="Original moderator", value=moderator, inline=False)
+        embed.add_field(name="Original reason", value=discord.utils.escape_mentions(reason)[:1024] or "Unavailable", inline=False)
+        embed.add_field(name="Current expiry", value=expiry)
+        embed.add_field(name="New duration", value=format_duration(seconds))
+
+        level = 1 if kind == "timeout" else 3 if appealable else 4
+        await self._prompt_punishment(
+            ctx, target, kind, level, embed, apply, label="Confirm override",
+            changed_message="The active punishment changed. Review it again before replacing it.",
+        )
+
+    async def _prompt_punishment(self, ctx, target, kind, level, embed, apply, *, label, changed_message):
+        guild = ctx.guild
+
+        async def confirm(interaction):
+            member = interaction.user if interaction.guild_id == guild.id else await guild.fetch_member(interaction.user.id)
+            if await self.bot.cog_disabled_in_guild(self, guild) or not getattr(self, kind).is_enabled(guild):
+                return await interaction.followup.send("This punishment is disabled.", ephemeral=True)
+            if not await self._has_level_member(guild, member, level):
+                return await interaction.followup.send("You no longer have permission to apply this punishment.", ephemeral=True)
+            check = SimpleNamespace(guild=guild, author=member)
+            current_target = target
+            if isinstance(target, discord.Member):
+                try:
+                    current_target = await guild.fetch_member(target.id)
+                except discord.NotFound:
+                    return await interaction.followup.send("This user is no longer a member of the server.", ephemeral=True)
+            allowed, error = await self._is_allowed_to_moderate(check, current_target)
+            if not allowed:
+                return await interaction.followup.send(error, ephemeral=True)
+            if getattr(ctx, "delete_selected", False) and not can_delete_message(interaction):
+                return await interaction.followup.send("Deleting the selected message requires Manage Messages for both you and the bot.", ephemeral=True)
+
+            async def respond(content):
+                await interaction.followup.send(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+            saved = await apply(member, respond)
+            if getattr(ctx, "delete_selected", False) and isinstance(saved, bool):
+                await delete_evidence_message(interaction, ctx.message, saved)
+
+        view = PunishmentConfirmView(ctx.author.id, confirm, label=label, changed_message=changed_message)
+        if getattr(ctx, "interaction", None) is not None:
+            await ctx.send(embed=embed, view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        else:
+            try:
+                await ctx.author.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                await ctx.send("Review is needed before continuing. Enable DMs or use the slash command to see the prompt.")
             else:
-                warning_msg = f"⚠️ **Warning:** {target} is already banned in this server. Do you want to update/override their existing ban entry?"
+                await ctx.send("Review the punishment prompt in your DMs.")
 
+    async def _process_ban(self, guild, target, moderator, reason, proof, appealable, temp_duration=None, automated=False, ctx=None):
+        previous = await self._get_active_ban(guild, target)
+
+        async def apply(acting_moderator, respond):
+            saved = await self._execute_ban_action(
+                guild, target, acting_moderator, reason, proof, appealable, temp_duration, automated,
+                is_override=previous is not None, expected_ban=previous,
+            )
+            if respond:
+                await respond(f"Banned {target.mention}. Duration: {format_duration(temp_duration)}.")
+            return saved
+
+        if previous:
+            if ctx is not None:
+                await self._prompt_override(ctx, target, "ban", previous, temp_duration, apply, appealable=appealable)
+            return None
+        try:
+            return await apply(moderator, ctx.send if ctx else None)
+        except PunishmentChanged:
             if ctx:
-                view = BanConflictView(self, target, moderator, new_action, reason, proof, temp_duration, appealable=appealable)
-                await ctx.send(warning_msg, view=view)
-                return
-
-        await self._execute_ban_action(guild, target, moderator, reason, proof, appealable, temp_duration, automated)
-        if ctx and not ban_entry:
-            if temp_duration:
-                days_display = format_duration(temp_duration)
-                await ctx.send(f"⏳ Temporarily banned {target} for {days_display}.")
-            else:
-                await ctx.send(f"🔨 Permanently banned {target}.")
+                await ctx.send("The active ban changed. Run the command again to review it.", ephemeral=True)
 
     @serialize_appeal_action
-    async def _execute_timeout(self, guild, target, moderator, reason, duration):
+    async def _execute_timeout(self, guild, target, moderator, reason, duration, *, expected_until=UNCHECKED):
+        if expected_until is not UNCHECKED:
+            target = await guild.fetch_member(target.id)
+            if active_timeout(target) != expected_until:
+                raise PunishmentChanged
+            if moderator.id != guild.me.id:
+                allowed, error = await self._is_allowed_to_moderate(SimpleNamespace(guild=guild, author=moderator), target)
+                if not allowed:
+                    raise PunishmentChanged(error)
         until = datetime.datetime.now(datetime.timezone.utc) + duration
         await target.timeout(until, reason=reason)
         punishment_id = await self.record_punishment(guild, target, "timeout", moderator, reason, until=until.timestamp())
@@ -909,7 +1180,11 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         await self.offer_appeal(guild, target, punishment_id)
 
     @serialize_appeal_action
-    async def _execute_ban_action(self, guild: discord.Guild, target: typing.Union[discord.Member, discord.User], moderator: typing.Union[discord.Member, discord.User], reason: str, proof: str, appealable: bool, temp_duration: int = None, automated: bool = False, is_override: bool = False):
+    async def _execute_ban_action(self, guild: discord.Guild, target: typing.Union[discord.Member, discord.User], moderator: typing.Union[discord.Member, discord.User], reason: str, proof: str, appealable: bool, temp_duration: int = None, automated: bool = False, is_override: bool = False, *, expected_ban=UNCHECKED):
+        if expected_ban is not UNCHECKED:
+            current = await self._get_active_ban(guild, target)
+            if ban_signature(current) != ban_signature(expected_ban):
+                raise PunishmentChanged
         desc = f"**Reason:** {reason}"
         if temp_duration:
             desc = f"**Duration:** {format_duration(temp_duration)}\n" + desc
@@ -942,9 +1217,10 @@ class AdvancedMod(AppealsMixin, commands.Cog):
         
         log_prefix = "Override: " if is_override else ""
         log_type = f"{log_prefix}Auto-Ban" if automated else (f"{log_prefix}Tempban" if temp_duration else (f"{log_prefix}Ban" if appealable else f"{log_prefix}Strict Ban"))
-        await self.log_immediate_action(guild, log_type, target, moderator, reason, proof, duration_seconds=temp_duration, appealable=appealable)
+        saved = await self.log_immediate_action(guild, log_type, target, moderator, reason, proof, duration_seconds=temp_duration, appealable=appealable)
         if not appealable and not automated:
             await self.create_request(SimpleNamespace(guild=guild, author=moderator), "director review (strict ban)", target, reason, proof, ping_level=5, appealable=False)
+        return saved
 
     @tasks.loop(minutes=1)
     @serialize_appeal_action
