@@ -54,13 +54,13 @@ New action logs in the source server include **Add evidence** and **Edit details
 Apply a punishment from a message
 ---------------------------------
 
-Right-click a user's message and choose **Apps → Apply Punishment**. On mobile, long-press the message to open its menu. Choose Warn, Timeout, Kick, or Ban, enter a reason, and submit. Timeouts and bans offer duration presets and custom durations. The moderation log captures the selected message as text with its author, time, channel, and attachment names. Long captures include the full text in a text file. Moderators with Manage Messages can choose to delete the message after the action or approval request has logged its evidence. The bot also needs Manage Messages.
+Right-click a user's message and choose **Apps → Apply Punishment**. On mobile, long-press the message to open its menu. Choose Warn, Timeout, Kick, or Ban, enter a reason, and submit. Timeouts and bans offer duration presets and custom durations. The moderation log captures the selected message as text with its author, time, channel, and attachment names. Long captures include the full text in a text file. Moderators with Manage Messages can choose to delete the message after the action or approval request has logged its evidence. The bot also needs Manage Messages. Message-based bans preserve chat history. Warning history shows an archive link only when the moderator can read its moderation log channel.
 
 The menu uses the same staff tiers, role hierarchy, approval requirements, and appeal settings as the moderation commands. Class I can warn, timeout, and request kicks. Ban requests require Class II, with Class III approval. Managers can disable ban appeals.
 
 Enable the message command with `[p]slash enable "Apply Punishment" message`, then run `[p]slash sync`.
 
 
-Replacing an active timeout or ban opens a confirmation with the original moderator, reason, and expiry when available. AdvancedMod uses its records first, then Discord audit logs when the bot has View Audit Log. The prefix commands send these prompts by DM. Slash commands, the message menu, and ban approvals show them privately in Discord. Automated warning escalation leaves active timeouts and bans in place.
+Replacing an active timeout or ban opens a confirmation with the original moderator, reason, and expiry when available. AdvancedMod uses its records and Discord audit logs to identify the original punishment. Ban overrides require View Audit Log and a matching ban entry so the confirmation applies to the same ban. The prefix commands send these prompts by DM. Slash commands, the message menu, and ban approvals show them privately in Discord. Automated warning escalation leaves active timeouts and bans in place.
 
 If a warning was recorded for the same user in the last minute, the command shows the previous moderator and reason. Choose **Warn anyway** to confirm a separate warning. Prefix commands send the review privately by DM.
