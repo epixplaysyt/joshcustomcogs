@@ -255,6 +255,13 @@ async def test_action_log_forwards_image_and_short_duration(make_cog, monkeypatc
     assert sent["embed"].footer.text == "Case #7"
     assert sent["allowed_mentions"].everyone is False
     assert create_case.call_args.kwargs["guild"] is source
+    assert sent["embed"].description == "**Reason**\nReason"
+    assert "Reason" not in fields
+    if local_available:
+        stored = await cog.log_record(source.id, 987).all()
+        local_embed = local.send.call_args.kwargs["embed"]
+        assert [field.value for field in local_embed.fields if field.name == "Reason"] == ["Reason"]
+        assert all(field["name"] not in {"Reason", "Source server"} for field in stored["embed"]["fields"])
 
 
 @pytest.mark.asyncio
@@ -313,10 +320,17 @@ async def test_log_buttons_check_staff_and_page_saved_details(make_cog):
     from AdvancedMod.log_views import LogView, render_log
     cog = make_cog("AdvancedMod.advmod")
     source = guild()
+    template = discord.Embed(title="Mod Action")
+    template.add_field(name="Reason", value="Stale reason")
+    template.add_field(name="Reason", value="Duplicate reason")
+    template.add_field(name="Edited by", value="Previous moderator")
+    template.add_field(name="Proof / Evidence", value="Saved evidence")
     record = {
         "channel_id": 10,
-        "embed": discord.Embed(title="Mod Action").to_dict(),
+        "embed": template.to_dict(),
         "details": "a" * 1000 + "next page",
+        "revision": 2,
+        "editor": "Current moderator",
     }
     await cog.log_record(source.id, 987).set(record)
     message = SimpleNamespace(
@@ -335,7 +349,11 @@ async def test_log_buttons_check_staff_and_page_saved_details(make_cog):
     cog._has_level_member.return_value = True
     await view.next.callback(interaction)
     paged = interaction.response.edit_message.call_args.kwargs["embed"]
-    assert paged.fields[0].value == "next page"
+    assert [(field.name, field.value) for field in paged.fields] == [
+        ("Proof / Evidence", "Saved evidence"),
+        ("Reason (Edit #2)", "next page"),
+        ("Edited by", "Current moderator"),
+    ]
     assert paged.footer.text == "Page 2/2"
     assert view.is_persistent()
 
@@ -364,8 +382,15 @@ async def test_log_edits_are_attributed_and_mirrored_without_replacing_attachmen
         guild=source, user=SimpleNamespace(display_name="Moderator", id=4),
         followup=SimpleNamespace(send=AsyncMock()),
     )
+    await cog.edit_log_details(interaction, message, 0, "Original details")
+    interaction.followup.send.assert_awaited_once_with("No changes were made.", ephemeral=True)
+    assert await cog.log_record(source.id, 987).all() == record
+    message.edit.assert_not_awaited()
+    forwarded.edit.assert_not_awaited()
+
     await cog.edit_log_details(interaction, message, 0, "Updated " * 200)
     await cog.edit_log_details(interaction, message, 0, "Stale edit")
+    await cog.edit_log_details(interaction, message, 1, ("Updated " * 200).strip())
     saved = await cog.log_record(source.id, 987).all()
     assert saved["revision"] == 1 and saved["details"].startswith("Updated ")
     message.edit.assert_awaited_once()
@@ -374,7 +399,14 @@ async def test_log_edits_are_attributed_and_mirrored_without_replacing_attachmen
         kwargs = edited.edit.call_args.kwargs
         assert "attachments" not in kwargs
         assert any(f.name == "Edited by" and "Moderator (`4`)" in f.value for f in kwargs["embed"].fields)
-    assert "Page 1/2" == message.edit.call_args.kwargs["embed"].footer.text
+    local_embed = message.edit.call_args.kwargs["embed"]
+    assert local_embed.footer.text == "Page 1/2"
+    assert [field.name for field in local_embed.fields] == ["Reason (Edit #1)", "Edited by"]
+    assert forwarded.edit.call_args.kwargs["embed"].description.startswith("**Reason (Edit #1)**\nUpdated")
+
+    await cog.edit_log_details(interaction, message, 1, "New reason")
+    assert [field.name for field in message.edit.call_args.kwargs["embed"].fields] == ["Reason (Edit #2)", "Edited by"]
+    assert forwarded.edit.call_args.kwargs["embed"].description == "**Reason (Edit #2)**\nNew reason"
 
 
 @pytest.mark.asyncio
