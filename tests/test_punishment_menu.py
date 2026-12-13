@@ -400,3 +400,36 @@ async def test_ban_identity_rejects_earlier_ban_when_a_newer_unban_exists(make_c
 
     server.audit_logs = audit_logs
     assert await cog._current_ban_event(server, member, Obj(reason="Spam")) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_lookup", ["fetch_ban", "fetch_user"])
+async def test_approval_lookup_error_replies_privately_and_leaves_request_pending(make_cog, failed_lookup):
+    from AdvancedMod.advmod import DynamicRequestView
+
+    cog, server, member, message, i = context_menu_fixture(make_cog)
+    cog._has_level_member = AsyncMock(return_value=True)
+    cog._execute_ban_action = AsyncMock()
+    i.message.attachments = []
+    failure = discord.HTTPException(Obj(status=503, reason="Unavailable"), "Discord is unavailable")
+    if failed_lookup == "fetch_ban":
+        server.fetch_ban = AsyncMock(side_effect=failure)
+    else:
+        server.get_member.return_value = None
+        cog.bot.fetch_user.side_effect = failure
+
+    pending = {
+        "queued": dict(message_id=i.message.id, type="tempban", target=member.id, author=56,
+                       reason="Spam", proof=snapshot_message(message), duration=86400),
+    }
+    await cog.config.guild(server).active_requests.set(pending)
+
+    await DynamicRequestView(cog).approve_button.callback(i)
+
+    i.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    response = i.followup.send.call_args
+    assert "still pending" in response.args[0]
+    assert response.kwargs["ephemeral"] is True
+    assert await cog.config.guild(server).active_requests() == pending
+    i.message.edit.assert_not_awaited()
+    cog._execute_ban_action.assert_not_awaited()

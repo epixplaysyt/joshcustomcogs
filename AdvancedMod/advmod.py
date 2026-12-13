@@ -71,15 +71,22 @@ class DynamicRequestView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
 
         target_id = req["target"]
-        target = guild.get_member(target_id) or await self.cog.bot.fetch_user(target_id)
+        ban_request = "ban" in req_type and "review" not in req_type
+        try:
+            target = guild.get_member(target_id) or await self.cog.bot.fetch_user(target_id)
+            previous = await self.cog._get_active_ban(guild, target) if ban_request else None
+            ban_event = await self.cog._current_ban_event(guild, target, previous) if previous else None
+        except discord.HTTPException:
+            return await interaction.followup.send(
+                "Could not verify the target or current ban with Discord. The request is still pending. Try again.",
+                ephemeral=True,
+            )
+
         reason = f"Request {req_id} approved by {interaction.user} | Original: {req['reason']}"
         proof = req["proof"]
         if interaction.message.attachments and not is_message_evidence(proof):
             proof = interaction.message.attachments[0].url
         appealable = req.get("appealable", True)
-        ban_request = "ban" in req_type and "review" not in req_type
-        previous = await self.cog._get_active_ban(guild, target) if ban_request else None
-        ban_event = await self.cog._current_ban_event(guild, target, previous) if previous else None
         duration = req.get("duration")
 
         async def apply(moderator, respond):
