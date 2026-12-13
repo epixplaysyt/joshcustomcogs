@@ -9,7 +9,33 @@ import discord
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 MAX_IMAGE = 10 * 1024 * 1024
+MESSAGE_EVIDENCE = "Captured message\n"
+MESSAGE_EVIDENCE_FILENAME = "message-evidence.txt"
 CDN_HOSTS = {"cdn.discordapp.com", "media.discordapp.net"}
+
+
+def snapshot_message(message):
+    author = message.author
+    content = message.content or "(No text content)"
+    evidence = (
+        f"{MESSAGE_EVIDENCE}Author: {author.display_name} (@{author.name}, ID {author.id})\n"
+        f"Sent: {message.created_at:%Y-%m-%d %H:%M:%S UTC}\n"
+        f"Channel: #{getattr(message.channel, 'name', 'unknown')} (ID {message.channel.id})\n"
+        f"Message ID: {message.id}\n\n{content}"
+    )
+    if message.attachments:
+        evidence += "\n\nAttachments: " + ", ".join(item.filename for item in message.attachments)
+    return evidence
+
+
+def is_message_evidence(proof):
+    return bool(proof and proof.startswith(MESSAGE_EVIDENCE))
+
+
+def message_evidence_excerpt(display, limit, note="…"):
+    if len(display) <= limit:
+        return display
+    return display[:limit - len(note)] + note
 
 
 def image_url(proof):
@@ -37,6 +63,8 @@ def discord_link_path(value):
 def format_proof_link(proof):
     if not proof or proof == "None Provided":
         return "None Provided"
+    if is_message_evidence(proof):
+        return discord.utils.escape_mentions(discord.utils.escape_markdown(proof))
     try:
         parts = urlsplit(proof)
         parts.port
@@ -52,6 +80,12 @@ def format_proof_link(proof):
 
 async def prepare_proof_delivery(proof):
     display = format_proof_link(proof)
+    if is_message_evidence(proof):
+        if len(display) <= 1024:
+            return display, None
+        file = discord.File(io.BytesIO(proof.encode("utf-8")), filename=MESSAGE_EVIDENCE_FILENAME)
+        excerpt = message_evidence_excerpt(display, 1024, "\n… Full text attached.")
+        return excerpt, file
     try:
         parts = urlsplit(proof)
         port = parts.port
@@ -81,7 +115,7 @@ async def prepare_proof_delivery(proof):
 
 
 def add_proof_field(embed, display, attachment):
-    if display and display != "None Provided" and not attachment:
+    if display and display != "None Provided" and (not attachment or attachment.filename == MESSAGE_EVIDENCE_FILENAME):
         embed.add_field(name="Proof / Evidence", value=display[:1024], inline=False)
 
 
