@@ -46,6 +46,7 @@ class PunishmentContext(commands.Context):
             bot=bot, interaction=interaction, message=evidence, command=command,
             view=StringView(""), prefix="/", invoked_with=command.name,
         )
+        interaction._baton = self
         self.delete_selected = delete_selected
 
     @property
@@ -141,6 +142,14 @@ class PunishmentForm(discord.ui.Modal):
             interaction, self.menu.evidence, self.action, options,
             proof=self.menu.proof, delete_selected=bool(self.delete_message and self.delete_message.value),
         )
+
+    async def on_error(self, interaction, error):
+        await super().on_error(interaction, error)
+        content = "An error occurred while processing the punishment. Check the current punishment and moderation log before retrying."
+        if interaction.response.is_done():
+            await interaction.followup.send(content, ephemeral=True)
+        else:
+            await interaction.response.send_message(content, ephemeral=True)
 
 
 class PunishmentMenu(discord.ui.View):

@@ -88,6 +88,68 @@ async def test_timeout_form_applies_custom_duration_once_for_menu_owner(make_cog
 
 
 @pytest.mark.asyncio
+async def test_punishment_form_runs_native_hybrid_command_checks(make_cog):
+    from redbot.core import commands
+
+    cog, server, member, message, i = context_menu_fixture(make_cog)
+    commands.Cog.__init__(cog)
+    cog.requires.ready_event.set()
+    cog.warn.cog = cog
+    cog.warn.requires.ready_event.set()
+    cog._has_level_member = AsyncMock(return_value=True)
+    cog._dm_user = AsyncMock()
+    cog.offer_appeal = AsyncMock()
+    cog.log_immediate_action = AsyncMock()
+    cog._process_warning_escalation = AsyncMock()
+    i.client = cog.bot
+    i.user.voice = None
+    i.user.roles = []
+    i.user.guild_permissions = discord.Permissions.none()
+    i._baton = discord.utils.MISSING
+    message.channel.type = discord.ChannelType.text
+    message.channel.guild = server
+    message.channel.category = None
+    cog.bot.verify_permissions_hooks = AsyncMock(return_value=None)
+
+    async def check_context(ctx, *, call_once=False):
+        assert ctx.author is i.user
+        assert ctx.command is cog.warn
+        return True
+
+    cog.bot.can_run = check_context
+    await cog.open_punishment_menu(i, message)
+    form = PunishmentForm(i.response.send_message.call_args.kwargs["view"], "warn")
+    form.reason._value = "Repeated spam"
+    await form.on_submit(i)
+
+    i.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    i.followup.send.assert_awaited_once()
+    assert "warning #1" in i.followup.send.call_args.kwargs["content"]
+    assert i.followup.send.call_args.kwargs["ephemeral"] is True
+    warnings = await cog.config.member_from_ids(server.id, member.id).warnings()
+    assert warnings[0]["mod"] == i.user.id
+    assert warnings[0]["proof"] == snapshot_message(message)
+
+
+@pytest.mark.asyncio
+async def test_punishment_form_reports_unexpected_failure_after_deferring(make_cog, caplog):
+    cog, _, _, message, i = context_menu_fixture(make_cog)
+    cog._has_level_member = AsyncMock(return_value=True)
+    cog.apply_message_punishment = AsyncMock(side_effect=RuntimeError("Processing failed"))
+    await cog.open_punishment_menu(i, message)
+    form = PunishmentForm(i.response.send_message.call_args.kwargs["view"], "warn")
+    form.reason._value = "Repeated spam"
+
+    await form._scheduled_task(i, [], {})
+
+    i.response.defer.assert_awaited_once()
+    i.followup.send.assert_awaited_once()
+    assert i.followup.send.call_args.kwargs["ephemeral"] is True
+    assert "Check the current punishment" in i.followup.send.call_args.args[0]
+    assert "Processing failed" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_message_ban_keeps_class_three_approval_and_evidence_link(make_cog):
     cog, _, member, message, i = context_menu_fixture(make_cog)
     cog._has_level_member = AsyncMock(side_effect=lambda guild, moderator, level: level <= 2)
