@@ -115,9 +115,12 @@ class DynamicRequestView(discord.ui.View):
                     await self.cog._execute_kick(guild, target, moderator, reason, appealable)
                     await self.cog.log_immediate_action(guild, "Kick", target, moderator, reason, proof, appealable=appealable)
 
-                await self._mark_approved(interaction.message, req, target, moderator, reason, proof)
                 async with group() as data:
                     data.pop(req_id, None)
+            try:
+                await self._mark_approved(interaction.message, req, target, moderator, reason, proof)
+            except discord.HTTPException:
+                return await respond("Request approved, but Discord could not update the request message.")
             await respond("Request approved.")
 
         if previous:
