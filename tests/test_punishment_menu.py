@@ -27,6 +27,7 @@ def context_menu_fixture(make_cog):
         attachments=[], delete=AsyncMock(), _state=Obj(),
     )
     i = interaction(server)
+    i.user.mention = "<@42>"
     i.channel_id = 20
     i.app_permissions = discord.Permissions(manage_messages=True)
     i.permissions = discord.Permissions(manage_messages=True)
@@ -203,6 +204,12 @@ async def test_ban_approval_requires_override_confirmation_for_existing_ban(make
     cog._has_level_member = AsyncMock(return_value=True)
     active_ban = Obj(reason="First ban [case:1]")
     server.fetch_ban = AsyncMock(return_value=active_ban)
+    server.me.guild_permissions = discord.Permissions(view_audit_log=True)
+
+    async def audit_logs(**kwargs):
+        yield Obj(id=991, target=member, reason=active_ban.reason, user=cog.bot.user)
+
+    server.audit_logs = audit_logs
     await cog.record_punishment(server, member, "ban", Obj(id=55), "Original ban", ban_reason=active_ban.reason)
     await cog.config.guild(server).active_requests.set({
         "new": dict(message_id=message.id, type="tempban", target=member.id, author=99,
@@ -217,7 +224,7 @@ async def test_ban_approval_requires_override_confirmation_for_existing_ban(make
     assert "Original ban" in [field.value for field in prompt["embed"].fields]
     assert "1 week" in [field.value for field in prompt["embed"].fields]
     await prompt["view"].confirm.callback(i)
-    assert cog._execute_ban_action.call_args.kwargs["expected_ban"] is active_ban
+    assert cog._execute_ban_action.call_args.kwargs["expected_ban_id"] == 991
     assert await cog.config.guild(server).active_requests() == {}
 
 
@@ -244,3 +251,152 @@ async def test_concurrent_warns_prompt_for_optional_confirmation(make_cog):
     assert "Original reason" in [field.value for field in prompt["embed"].fields]
     await view.confirm.callback(i)
     assert len(await warnings()) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete_selected,review_posted", [(False, True), (True, False), (True, True)])
+async def test_message_ban_preserves_history_and_counts_director_review_evidence(make_cog, delete_selected, review_posted):
+    cog, server, member, message, i = context_menu_fixture(make_cog)
+    cog._has_level_member = AsyncMock(return_value=True)
+    cog.ban.can_run = AsyncMock(return_value=True)
+    cog.ban.cog = cog
+    server.fetch_ban = AsyncMock(return_value=None)
+    server.ban = AsyncMock()
+    cog._dm_user = AsyncMock()
+    cog.offer_appeal = AsyncMock()
+    cog.log_immediate_action = AsyncMock(return_value=None)
+    cog.create_request = AsyncMock(return_value=Obj(id=120) if review_posted else None)
+
+    await cog.apply_message_punishment(
+        i, message, "ban", {"reason": "Spam", "duration": "7d", "allow_appeals": False},
+        proof=snapshot_message(message), delete_selected=delete_selected,
+    )
+
+    assert server.ban.call_args.args == (member,)
+    assert server.ban.call_args.kwargs["delete_message_seconds"] == 0
+    assert cog.create_request.call_args.args[1] == "director review (strict ban)"
+    assert message.delete.await_count == int(delete_selected and review_posted)
+
+
+@pytest.mark.asyncio
+async def test_queued_message_ban_approval_does_not_purge_history(make_cog):
+    from AdvancedMod.advmod import DynamicRequestView
+
+    cog, server, member, message, i = context_menu_fixture(make_cog)
+    cog._has_level_member = AsyncMock(return_value=True)
+    server.fetch_ban = AsyncMock(return_value=None)
+    server.ban = AsyncMock()
+    cog._dm_user = AsyncMock()
+    cog.offer_appeal = AsyncMock()
+    cog.log_immediate_action = AsyncMock()
+    i.user.mention = "<@42>"
+    i.message.attachments = []
+    await cog.config.guild(server).active_requests.set({
+        "queued": dict(message_id=i.message.id, type="tempban", target=member.id, author=56,
+                       reason="Spam", proof=snapshot_message(message), duration=86400),
+    })
+
+    await DynamicRequestView(cog).approve_button.callback(i)
+
+    assert server.ban.call_args.kwargs["delete_message_seconds"] == 0
+    assert await cog.config.guild(server).active_requests() == {}
+
+
+@pytest.mark.asyncio
+async def test_warning_history_only_links_log_for_readers_and_hides_capture(make_cog):
+    cog, server, member, message, i = context_menu_fixture(make_cog)
+    cog._has_level_member = AsyncMock(return_value=True)
+    cog._dm_user = AsyncMock()
+    cog.offer_appeal = AsyncMock()
+    cog._process_warning_escalation = AsyncMock()
+    staff_log = Obj(id=701, permissions_for=Mock(return_value=discord.Permissions.none()))
+    cog.log_immediate_action = AsyncMock(return_value=Obj(guild=server, id=702, channel=staff_log))
+    server.get_channel_or_thread = Mock(return_value=staff_log)
+    ctx = Obj(guild=server, author=i.user, send=AsyncMock())
+
+    await cog.warn.callback(cog, ctx, member, "Spam", proof_link=snapshot_message(message))
+    stored = await cog.config.member_from_ids(server.id, member.id).warnings()
+    assert stored[0]["evidence_log"] == {"channel": 701, "message": 702}
+    assert message.content in stored[0]["proof"]
+
+    for allowed in (False, True):
+        staff_log.permissions_for.return_value = discord.Permissions(view_channel=allowed, read_message_history=allowed)
+        await cog.warnings.callback(cog, ctx, member)
+        history = ctx.send.call_args.kwargs["embed"].fields[0].value
+        assert message.content not in history and "Channel: #chat" not in history
+        assert ("https://discord.com/channels/1/701/702" in history) is allowed
+
+
+@pytest.mark.asyncio
+async def test_denial_defers_while_review_lock_is_held(make_cog):
+    import asyncio
+    from AdvancedMod.advmod import DynamicRequestView
+
+    cog, server, _, _, i = context_menu_fixture(make_cog)
+    cog._has_level_member = AsyncMock(return_value=True)
+    deferred = asyncio.Event()
+    i.response.defer.side_effect = lambda **kwargs: deferred.set()
+    await cog.config.guild(server).active_requests.set({
+        "queued": dict(message_id=i.message.id, type="tempban", target=700, author=56),
+    })
+    view = DynamicRequestView(cog)
+
+    async with cog._request_review_lock:
+        task = asyncio.create_task(view.deny_button.callback(i))
+        await asyncio.wait_for(deferred.wait(), timeout=1)
+        i.message.edit.assert_not_awaited()
+    await task
+    i.message.edit.assert_awaited_once()
+    assert await cog.config.guild(server).active_requests() == {}
+    assert i.followup.send.call_args.args[0] == "Request denied."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [None, "Same reason"])
+async def test_ban_override_rejects_replaced_ban_even_with_same_reason(make_cog, reason):
+    cog, server, member, _, i = context_menu_fixture(make_cog)
+    cog._has_level_member = AsyncMock(return_value=True)
+    server.me.guild_permissions = discord.Permissions(view_audit_log=True)
+    server.fetch_ban = AsyncMock(return_value=Obj(reason=reason))
+    server.ban = AsyncMock()
+    event = Obj(id=1, target=member, reason=reason, user=Obj(id=456))
+
+    async def audit_logs(**kwargs):
+        yield event
+
+    server.audit_logs = audit_logs
+    ctx = Obj(guild=server, author=i.user, interaction=i, send=AsyncMock())
+    await cog._process_ban(server, member, i.user, "Override", "Proof", True, temp_duration=86400, ctx=ctx)
+    prompt = ctx.send.call_args.kwargs["view"]
+    event = Obj(id=2, target=member, reason=reason, user=Obj(id=789))
+    await prompt.confirm.callback(i)
+    server.ban.assert_not_awaited()
+    assert "changed" in i.followup.send.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_ban_without_audit_identity_does_not_offer_confirmation(make_cog):
+    cog, server, member, _, i = context_menu_fixture(make_cog)
+    server.me.guild_permissions = discord.Permissions.none()
+    server.fetch_ban = AsyncMock(return_value=Obj(reason=None))
+    server.ban = AsyncMock()
+    ctx = Obj(guild=server, author=i.user, interaction=i, send=AsyncMock())
+    await cog._process_ban(server, member, i.user, "Override", "Proof", True, temp_duration=86400, ctx=ctx)
+    assert "could not be verified" in ctx.send.call_args.args[0]
+    assert "view" not in ctx.send.call_args.kwargs
+    server.ban.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ban_identity_rejects_earlier_ban_when_a_newer_unban_exists(make_cog):
+    cog, server, member, _, _ = context_menu_fixture(make_cog)
+    server.me.guild_permissions = discord.Permissions(view_audit_log=True)
+
+    async def audit_logs(*, action, **kwargs):
+        if action == discord.AuditLogAction.ban:
+            yield Obj(id=1, target=member, reason="Spam")
+        else:
+            yield Obj(id=2, target=member)
+
+    server.audit_logs = audit_logs
+    assert await cog._current_ban_event(server, member, Obj(reason="Spam")) is None
