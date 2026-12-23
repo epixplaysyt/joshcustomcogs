@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "PayoutTracker",
+    "short": "Track ClickUp payouts and send Discord notifications.",
+    "description": "Track ClickUp payouts and send Discord notifications.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Retains payout records including recipient IDs, Roblox names, task and message IDs and status for reconciliation. ClickUp holds its own copy."
+}

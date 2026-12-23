@@ -154,14 +154,16 @@ class TicketConfirmationView(discord.ui.View):
             self.stop()
             
             try:
-                channel = await self.cog._create_ticket(
-                    self.guild, self.user, dept_name, self.initial_message.content,
-                    initial_message_created_at=self.initial_message.created_at,
+                channel = await self.cog._open_ticket(
+                    self.guild, [self.user], dept_name, content=self.initial_message.content,
+                    received=self.initial_message.created_at,
                 )
             except Exception:
                 await interaction.message.edit(content="❌ Failed to create ticket. Please ensure the bot has 'Manage Channels' permissions.", view=None)
                 return
 
+            if not channel:
+                return await interaction.message.edit(content="Routing changed. Send your message again.", view=None)
             if channel:
                 main_guild = await self.cog._get_main_guild(self.guild)
                 member = main_guild.get_member(self.user.id)
@@ -208,8 +210,9 @@ class UserCloseConfirmationView(discord.ui.View):
         self.stop()
         for child in self.children:
             child.disabled = True
-        await interaction.response.edit_message(content="🔒 **Ticket closed successfully.**", view=self)
-        await self.cog._user_initiated_close(self.user, self.channel)
+        await interaction.response.edit_message(content="Closing ticket…", view=self)
+        closed = await self.cog._user_initiated_close(self.user, self.channel)
+        await interaction.edit_original_response(content="Ticket closed." if closed else "Unable to close. Check with support.")
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️")
     async def cancel_close(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -240,6 +243,7 @@ class ReplyConfirmationView(discord.ui.View):
         self.specific_target_id = specific_target_id
         self.reply_to = reply_to
         self.recipients = recipients
+        self.source_message = None
         self.message = None
 
     @discord.ui.button(label="Send reply", style=discord.ButtonStyle.success, emoji="✅")
@@ -259,6 +263,11 @@ class ReplyConfirmationView(discord.ui.View):
             attachments=self.attachments, specific_target_id=self.specific_target_id,
             reply_to=self.reply_to, recipients=self.recipients,
         )
+        if sent and self.source_message:
+            try:
+                await self.source_message.delete()
+            except discord.HTTPException:
+                pass
         text = "Reply sent to the selected recipients." if sent else "No reply was delivered. Check ticket access and whether the recipients can receive DMs."
         await interaction.edit_original_response(content=text, embed=None, view=self)
 

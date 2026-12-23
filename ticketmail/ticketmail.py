@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import suppress
 import discord
 from redbot.core import commands, Config
 from redbot.core.utils.chat_formatting import humanize_timedelta
@@ -56,6 +58,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             owner_ids=[],
             claimed_by=None, 
             ticket_id=None,
+            archive_receipt={},
+            notice_ids={},
+            escalation_id=None,
             department=None
         )
         
@@ -65,6 +70,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             "🎫 Need help? DM me to talk to staff!"
         ]
         self.status_index = 0
+        self._open_lock = asyncio.Lock()
+        self._closing = set()
+        self._changed = set()
         self.init_claims()
         self.init_relay()
         
@@ -73,8 +81,10 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
     async def cog_load(self):
         await self.restore_claim_views()
+        self._access_task = asyncio.create_task(self._restore_access())
 
     def cog_unload(self):
+        self._access_task.cancel()
         self.presence_loop.cancel()
         self.scheduled_close_loop.cancel()
         try:
@@ -84,8 +94,11 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
     async def _check_staff_interaction(self, interaction: discord.Interaction, allow_assigned=False) -> bool:
         staff_guild_id = await self.config.default_guild_id()
-        if not interaction.guild or (staff_guild_id and interaction.guild.id != staff_guild_id):
+        if not interaction.guild or interaction.guild.id != staff_guild_id:
             await interaction.response.send_message("Use this command in the staff server.", ephemeral=True)
+            return False
+        if await self.bot.cog_disabled_in_guild(self, interaction.guild):
+            await interaction.response.send_message("Ticketmail is disabled here.", ephemeral=True)
             return False
         if allow_assigned:
             if not await self.is_department_staff(interaction.channel, interaction.user):
@@ -103,9 +116,78 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
         }
         role = guild.get_role(role_id) if role_id else None
-        if role and role != guild.default_role:
+        if role and role != guild.default_role and role.id != guild.id:
             overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
         return overwrites
+
+    async def red_delete_data_for_the_user(self, *, user_id, **kwargs):
+        # Keep only the live routing pointer until the ticket closes.
+        user = self.config.user_from_id(user_id)
+        async with user.all() as data:
+            data.update(history_count=0, last_ticket_time=None)
+
+    async def _restore_access(self):
+        await self.bot.wait_until_red_ready()
+        guild = self.bot.get_guild(await self.config.default_guild_id())
+        if not guild or await self.bot.cog_disabled_in_guild(self, guild):
+            return
+        for channel_id, data in (await self.config.all_channels()).items():
+            channel = guild.get_channel(channel_id)
+            if not channel or not (data.get("owner_id") or data.get("owner_ids")):
+                continue
+            with suppress(discord.HTTPException):
+                if channel.overwrites_for(guild.default_role).view_channel is not False:
+                    await channel.set_permissions(guild.default_role, view_channel=False)
+                for uid in data.get("assignee_access_grants", {}):
+                    member = guild.get_member(int(uid))
+                    if member:
+                        await self._revoke_stale(channel, member)
+
+    async def _revoke_stale(self, channel, member, *, departed=False):
+        async with self._claim_lock:
+            data = await self.config.channel(channel).all()
+            if not departed and await self.is_department_staff(channel, member, data):
+                return
+            if str(member.id) in data["assignee_access_grants"]:
+                await self.restore_overwrite(channel, member, data)
+            async with self.config.channel(channel).all() as stored:
+                stored["assignee_access_grants"].pop(str(member.id), None)
+                stored["assignee_invites"].pop(str(member.id), None)
+                stored["co_assignees"] = [uid for uid in stored["co_assignees"] if uid != member.id]
+                if stored["claimed_by"] == member.id:
+                    stored.update(claimed_by=None, restricted_reply=False, assignee_invites={})
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after):
+        if before.roles == after.roles or after.guild.id != await self.config.default_guild_id():
+            return
+        for cid, data in (await self.config.all_channels()).items():
+            if (after.id == data.get("claimed_by") or after.id in data.get("co_assignees", [])
+                    or str(after.id) in data.get("assignee_invites", {})):
+                channel = after.guild.get_channel(cid)
+                if channel:
+                    await self._revoke_stale(channel, after)
+
+    async def _route_to_role(self, interaction, role, department=None):
+        if not role or role == interaction.guild.default_role:
+            await interaction.response.send_message("Configure a private staff role first.", ephemeral=True)
+            return False
+        channel = interaction.channel
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.config.channel(channel).ticket_id.get_lock(), self._claim_lock, self._relay_lock:
+            if not await self._ticket_users(channel):
+                await interaction.followup.send("This ticket is closed.", ephemeral=True)
+                return False
+            # Replace all ticket grants together so a failed Discord edit leaves the original ACL intact.
+            await channel.edit(overwrites=self._ticket_overwrites(channel.guild, role.id), topic=None)
+            async with self.config.channel(channel).all() as data:
+                if department:
+                    data["department"] = department
+                data.update(escalation_id=None if department else role.id, claimed_by=None,
+                            co_assignees=[], restricted_reply=False, assignee_invites={}, assignee_access_grants={})
+            async with self.config.guild(channel.guild).scheduled_closes() as scheduled:
+                scheduled.pop(str(channel.id), None)
+        return True
 
     async def _get_main_guild(self, guild: discord.Guild) -> discord.Guild:
         main_guild_id = await self.config.guild(guild).main_guild_id()
@@ -157,6 +239,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             except Exception:
                 await new_channel.delete(reason="Ticket migration failed; original preserved")
                 raise
+            data.update(claimed_by=None, restricted_reply=False, co_assignees=[], assignee_invites={},
+                        assignee_access_grants={}, escalation_id=None, archive_receipt={})
             await self.config.channel(new_channel).set(data)
             for uid in target_ids:
                 await self.config.user_from_id(uid).active_channel_id.set(new_channel.id)
@@ -253,7 +337,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         if not default_guild_id: 
             return
         guild = self.bot.get_guild(default_guild_id)
-        if not guild: 
+        if not guild or await self.bot.cog_disabled_in_guild(self, guild):
             return
             
         busy_mode = await self.config.guild(guild).busy_mode()
@@ -277,6 +361,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
     @tasks.loop(minutes=1)
     async def scheduled_close_loop(self):
         for guild in self.bot.guilds:
+            if await self.bot.cog_disabled_in_guild(self, guild):
+                continue
             sc = await self.config.guild(guild).scheduled_closes()
             if not sc:
                 continue
@@ -293,7 +379,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                             closed = await self._execute_close(
                                 channel, data["reason"], data["anon"], data["closer_id"],
                                 data.get("private", False), data.get("silent", False),
-                                text_only=data.get("text_only", False),
+                                text_only=data.get("text_only", False), schedule=data,
                             )
                             if not closed:
                                 continue
@@ -304,7 +390,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             if to_remove:
                 async with self.config.guild(guild).scheduled_closes() as sc_write:
                     for cid in to_remove:
-                        if cid in sc_write:
+                        if sc_write.get(cid) == sc[cid]:
                             del sc_write[cid]
 
     @scheduled_close_loop.before_loop
@@ -319,12 +405,21 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             active_channel_id = await self.config.user(user).active_channel_id()
             if active_channel_id:
                 ticket_channel = self.bot.get_channel(active_channel_id)
-                if ticket_channel:
+                if ticket_channel and not await self.bot.cog_disabled_in_guild(self, ticket_channel.guild):
                     await ticket_channel.typing()
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
+        if member.guild.id == await self.config.default_guild_id():
+            for channel_id, data in (await self.config.all_channels()).items():
+                channel = member.guild.get_channel(channel_id)
+                if channel and (str(member.id) in data.get("assignee_access_grants", {})
+                                or member.id == data.get("claimed_by")
+                                or str(member.id) in data.get("assignee_invites", {})):
+                    await self._revoke_stale(channel, member, departed=True)
         for guild in self.bot.guilds:
+            if await self.bot.cog_disabled_in_guild(self, guild):
+                continue
             main_guild = await self._get_main_guild(guild)
             if member.guild.id != main_guild.id:
                 continue
@@ -353,6 +448,30 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                         await self._execute_close(channel, reason="Ticket opener left the server", anonymous=True, closer_id=self.bot.user.id)
 
 
+    async def _send_ticket_notice(self, channel, user, embed):
+        # Replies to greetings and scheduled close warnings belong to this ticket.
+        sent = await user.send(embed=embed)
+        async with self.config.channel(channel).notice_ids() as notices:
+            ids = notices.setdefault(str(user.id), [])
+            ids.append(sent.id)
+            del ids[:-20]
+
+    async def _open_ticket(self, guild, users, department, *, group=False, content="", received=None):
+        async with self._open_lock:
+            if guild.id != await self.config.default_guild_id() or await self.bot.cog_disabled_in_guild(self, guild):
+                return None
+            for user in users:
+                active = await self.config.user(user).active_channel_id()
+                existing = self.bot.get_channel(active) if active else None
+                if existing:
+                    if group or existing.guild != guild or user.id not in await self._ticket_users(existing):
+                        return None
+                    previous = await self.config.channel(existing).department()
+                    return existing if previous in (None, department) else None
+            if group:
+                return await self._create_group_ticket(guild, users, department)
+            return await self._create_ticket(guild, users[0], department, content, initial_message_created_at=received)
+
     async def _create_group_ticket(self, guild: discord.Guild, users: list, department: str = "general"):
         departments = await self.config.guild(guild).departments()
         if not isinstance(departments, dict) or department not in departments:
@@ -375,8 +494,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         role_mention = None
         if role_id:
             dept_role = guild.get_role(role_id)
-            if dept_role:
-                await channel.set_permissions(dept_role, read_messages=True, send_messages=True)
+            if dept_role and dept_role != guild.default_role:
                 role_mention = dept_role.mention
 
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -408,12 +526,12 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     color=discord.Color.green(),
                     timestamp=now
                 )
-                await user.send(embed=user_embed)
+                await self._send_ticket_notice(channel, user, user_embed)
 
                 dept_embed_dict = dept_data.get("embed") if isinstance(dept_data, dict) else None
                 if dept_embed_dict:
                     custom_greeting_embed = discord.Embed.from_dict(dept_embed_dict)
-                    await user.send(embed=custom_greeting_embed)
+                    await self._send_ticket_notice(channel, user, custom_greeting_embed)
             except discord.Forbidden:
                 await channel.send(f"⚠️ **Warning:** Could not DM {user.name}.")
 
@@ -444,8 +562,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         role_mention = None
         if role_id:
             dept_role = guild.get_role(role_id)
-            if dept_role:
-                await channel.set_permissions(dept_role, read_messages=True, send_messages=True)
+            if dept_role and dept_role != guild.default_role:
                 role_mention = dept_role.mention
 
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -482,10 +599,6 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         else:
             last_time_str = f"<t:{int(last_ticket_time)}:R>" if last_ticket_time else "Unknown"
             history_str = f"{history_count} previous ticket(s)\n**Last Ticket:** {last_time_str}"
-
-        main_guild = await self._get_main_guild(guild)
-        member = main_guild.get_member(user.id)
-        role_name = member.top_role.name if member else "User"
 
         embed = discord.Embed(
             title=f"🎫 Ticket Created - {ticket_id}",
@@ -540,12 +653,12 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     inline=False
                 )
             
-            await user.send(embed=user_embed)
+            await self._send_ticket_notice(channel, user, user_embed)
 
             dept_embed_dict = dept_data.get("embed") if isinstance(dept_data, dict) else None
             if dept_embed_dict:
                 custom_greeting_embed = discord.Embed.from_dict(dept_embed_dict)
-                await user.send(embed=custom_greeting_embed)
+                await self._send_ticket_notice(channel, user, custom_greeting_embed)
             
             if initial_message_content:
                 matched_response = None
@@ -561,7 +674,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                         color=discord.Color.blue(),
                         timestamp=now
                     )
-                    await user.send(embed=ar_embed)
+                    await self._send_ticket_notice(channel, user, ar_embed)
                     
                     chan_ar_embed = discord.Embed(
                         title="🤖 Auto-Responder Triggered",
@@ -601,14 +714,30 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 except discord.Forbidden:
                     pass
             else:
-                await self._execute_close(channel, reason="Closed by user request", anonymous=False, closer_id=user.id)
+                return await self._execute_close(channel, reason="Closed by user request", anonymous=False, closer_id=user.id)
+
+            return True
+        return False
 
     async def _generate_html_transcript(self, channel, owners_text, closer_display, reason, ticket_id, *, text_only=False):
         return await render_transcript(self, channel, owners_text, closer_display, reason, ticket_id, text_only=text_only)
 
-    async def _execute_close(
+    async def _execute_close(self, channel, reason, anonymous, closer_id, private=False, silent=False,
+                             *, text_only=False, schedule=None):
+        if channel.id in self._closing:
+            return False
+        self._closing.add(channel.id)
+        try:
+            async with self.config.channel(channel).ticket_id.get_lock():
+                return await self._archive_and_close(channel, reason, anonymous, closer_id, private,
+                                                     silent, text_only=text_only, schedule=schedule)
+        finally:
+            self._closing.discard(channel.id)
+            self._changed.discard(channel.id)
+
+    async def _archive_and_close(
         self, channel: discord.TextChannel, reason: str, anonymous: bool, closer_id: int,
-        private: bool = False, silent: bool = False, *, text_only: bool = False,
+        private: bool = False, silent: bool = False, *, text_only: bool = False, schedule=None,
     ):
         owner_ids = await self.config.channel(channel).owner_ids()
         legacy_id = await self.config.channel(channel).owner_id()
@@ -632,14 +761,31 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         closer_display = "Support Team" if anonymous else (f"{closer.name} ({closer.id})" if closer else f"System/Unknown ({closer_id})")
         closer_user_dm_str = "the **Support Team**" if anonymous else (f"**{closer.display_name}**" if closer else "**Staff**")
 
-        try:
-            closing_embed = discord.Embed(
-                description="🔒 Closing ticket and archiving transcript...",
-                color=discord.Color.red()
-            )
-            await channel.send(embed=closing_embed)
-        except Exception:
-            pass
+        settings = self.config.guild(channel.guild)
+        latest = getattr(channel, "last_message_id", None)
+        async def current():
+            if channel.id in self._changed or latest != getattr(channel, "last_message_id", None):
+                return False
+            if schedule is not None and (await settings.scheduled_closes()).get(str(channel.id)) != schedule:
+                return False
+            if private or schedule is not None:
+                member = channel.guild.get_member(closer_id)
+                if not member:
+                    return False
+                permissions = channel.permissions_for(member)
+                if not (permissions.view_channel and permissions.read_message_history and
+                        (permissions.manage_messages or await self.bot.is_owner(member))):
+                    return False
+            return True
+
+        if not await current():
+            return False
+        receipt = dict(last=latest, private=private, closer=closer_id, reason=reason, anonymous=anonymous,
+                       text_only=text_only, destination=await settings.log_channel_id())
+        stored = self.config.channel(channel).archive_receipt
+        if latest and await stored() == receipt:
+            return await self._finish_close(channel, target_ids, closer_display, closer_user_dm_str,
+                                            ticket_id, reason, silent)
 
         first_user_msg = None
         async for m in channel.history(limit=None, oldest_first=True):
@@ -683,6 +829,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             await channel.send(f"{exc}{hint}", allowed_mentions=NO_MENTIONS)
             return False
 
+        if not await current():
+            await channel.send("Closure cancelled. Ticket activity, schedule or access changed.")
+            return False
         if private:
             if closer:
                 try:
@@ -737,7 +886,17 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     await channel.send(f"Transcript delivery failed. The ticket has been preserved.{hint}")
                     return False
 
+        await stored.set(receipt)
+        if not await current():
+            await channel.send("Activity or access changed during archival. The ticket is still open.")
+            return False
+        return await self._finish_close(channel, target_ids, closer_display, closer_user_dm_str,
+                                        ticket_id, reason, silent)
+
+    async def _finish_close(self, channel, target_ids, closer_display, closer_user_dm_str,
+                            ticket_id, reason, silent):
         await channel.delete(reason=f"Modmail closure by {closer_display}")
+        closed_at = discord.utils.utcnow()
         await self._clear_ticket_relays(channel.id)
         await self._clear_response_waits(channel.guild, channel.id)
         for uid in target_ids:
@@ -754,9 +913,11 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     user_embed.add_field(name="Reason", value=reason, inline=False)
                     user_embed.set_footer(text=f"Date: {date_str}")
                     await user.send(embed=user_embed)
-                except discord.Forbidden:
+                except discord.HTTPException:
                     pass
-            await self.config.user_from_id(uid).active_channel_id.set(None)
+            active = self.config.user_from_id(uid).active_channel_id
+            if await active() == channel.id:
+                await active.set(None)
         
         await self.config.channel(channel).clear()
         return True
@@ -765,7 +926,11 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         self, channel, author, content, anonymous, attachments, specific_target_id=None,
         *, reply_to=None, recipients=None,
     ):
-        async with self._claim_lock, self._relay_lock:
+        if await self.bot.cog_disabled_in_guild(self, channel.guild):
+            return False
+        if channel.id in self._closing:
+            self._changed.add(channel.id)
+        async with self.config.channel(channel).ticket_id.get_lock(), self._claim_lock, self._relay_lock:
             return await self._send_staff_reply(
                 channel, author, content, anonymous, attachments, specific_target_id,
                 reply_to=reply_to, recipients=recipients,
@@ -919,23 +1084,13 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         else:
             return
 
-        attachments_data = []
-        for a in message.attachments:
-            try:
-                bytes_data = await a.read()
-                attachments_data.append((bytes_data, a.filename))
-            except Exception:
-                pass
-
         try:
-            await message.delete()
-        except discord.NotFound:
-            return
-        except discord.Forbidden:
-            pass
+            attachments_data = [(await a.read(), a.filename) for a in message.attachments]
+        except discord.HTTPException:
+            return await message.channel.send("Attachment unavailable. Reply kept for retry.")
 
         if len(target_ids) == 1 or specific_target_id:
-            await self._execute_staff_reply_action(
+            sent = await self._execute_staff_reply_action(
                 channel=message.channel,
                 author=message.author,
                 content=clean_content,
@@ -945,6 +1100,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 reply_to=reply_message_id(message),
                 recipients=native_recipients,
             )
+            if sent:
+                with suppress(discord.HTTPException):
+                    await message.delete()
             return
 
         view = ReplyConfirmationView(
@@ -958,6 +1116,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         )
         conf_msg = await message.channel.send(embed=embed, view=view)
         view.message = conf_msg
+        view.source_message = message
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -973,9 +1132,24 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
             active_channel_id = await self.config.user(message.author).active_channel_id()
             channel = self.bot.get_channel(active_channel_id) if active_channel_id else None
+            staff_dm = self.bot.get_cog("DMUtils")
+            if staff_dm and await staff_dm.route_dm(message, ticket_active=bool(channel)):
+                return
+            reference = reply_message_id(message)
+            if reference:
+                link = await self._dm_link(message.channel.id, reference).all()
+                notices = await self.config.channel(channel).notice_ids() if channel else {}
+                if not channel or (link.get("channel_id") != channel.id
+                                   and reference not in notices.get(str(message.author.id), [])):
+                    await message.channel.send("That reply is outside your current ticket. Send a new message to contact support.")
+                    return
 
             if channel:
                 guild = channel.guild
+                if guild.id != await self.config.default_guild_id() or await self.bot.cog_disabled_in_guild(self, guild):
+                    return
+                if channel.id in self._closing:
+                    self._changed.add(channel.id)
                 blocked_users = await self.config.guild(guild).blocked_users()
                 if message.author.id in blocked_users:
                     return
@@ -1020,18 +1194,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 default_guild_id = await self.config.default_guild_id()
                 guild = self.bot.get_guild(default_guild_id) if default_guild_id else None
                 
-                user_mutual_guild = None
-                for g in self.bot.guilds:
-                    if g.get_member(message.author.id):
-                        user_mutual_guild = g
-                        break
-                if not guild:  
-                    guild = user_mutual_guild
-                        
-                if not guild:  
-                    guild = self.bot.guilds[0] if self.bot.guilds else None
-
-                if not guild:
+                if not guild or await self.bot.cog_disabled_in_guild(self, guild):
                     return
 
                 main_guild = await self._get_main_guild(guild)
@@ -1052,9 +1215,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 if len(departments) == 1:
                     dept_name = list(departments.keys())[0]
                     try:
-                        channel = await self._create_ticket(
-                            guild, message.author, dept_name, message.content,
-                            initial_message_created_at=message.created_at,
+                        channel = await self._open_ticket(
+                            guild, [message.author], dept_name, content=message.content,
+                            received=message.created_at,
                         )
                         if channel:
                             role_name = member.top_role.name if member else "User"
@@ -1067,8 +1230,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                                     await ghost.delete()
                                 except Exception:
                                     pass
-                    except Exception:
-                        pass
+                    except discord.HTTPException:
+                        await message.channel.send("Delivery failed. Keep the original and retry or contact staff.")
                     return
 
                 embed = discord.Embed(
@@ -1086,6 +1249,10 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     pass
 
         else:
+            if await self.bot.cog_disabled_in_guild(self, message.guild):
+                return
+            if message.channel.id in self._closing:
+                self._changed.add(message.channel.id)
             owner_ids = await self.config.channel(message.channel).owner_ids()
             legacy_id = await self.config.channel(message.channel).owner_id()
             target_ids = owner_ids if owner_ids else ([legacy_id] if legacy_id else [])
@@ -1117,18 +1284,10 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 member = main_guild.get_member(message.author.id) or message.guild.get_member(message.author.id)
                 staff_name = member.display_name if member else message.author.display_name
                 
-                attachments_data = []
-                for a in message.attachments:
-                    try:
-                        bytes_data = await a.read()
-                        attachments_data.append((bytes_data, a.filename))
-                    except Exception:
-                        pass
-
                 try:
-                    await message.delete()
-                except (discord.Forbidden, discord.NotFound):
-                    pass
+                    attachments_data = [(await a.read(), a.filename) for a in message.attachments]
+                except discord.HTTPException:
+                    return await message.channel.send("Could not copy an attachment. Original note kept.")
 
                 def get_files():
                     return [discord.File(io.BytesIO(b), filename=fn) for b, fn in attachments_data]
@@ -1144,6 +1303,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 reference = reply_reference(message.channel.id, reply_id) if original else None
                 await message.channel.send(embed=note_embed, files=get_files(), reference=reference, allowed_mentions=NO_MENTIONS)
 
+                with suppress(discord.HTTPException):
+                    await message.delete()
                 pings = [m.mention for m in message.mentions] + [r.mention for r in message.role_mentions]
                 if pings:
                     try:
@@ -1170,7 +1331,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         if active_channel_id and guild.get_channel(active_channel_id):
             return await interaction.followup.send(f"❌ This user already has an open ticket: <#{active_channel_id}>", ephemeral=True)
 
-        channel = await self._create_ticket(guild, user, "general", "")
+        channel = await self._open_ticket(guild, [user], "general")
+        if not channel:
+            return await interaction.followup.send("Ticket routing changed. Try again.", ephemeral=True)
         await interaction.followup.send(f"✅ Ticket channel created in {channel.mention}", ephemeral=True)
 
     @ticket_group.command(name="group", description="Create a group ticket with multiple users.")
@@ -1203,10 +1366,12 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             if active_id and guild.get_channel(active_id):
                 return await interaction.followup.send(f"❌ User {u.name} already has an open ticket.")
                 
-        channel = await self._create_group_ticket(guild, users)
+        channel = await self._open_ticket(guild, list({u.id: u for u in users}.values()), "general", group=True)
+        if not channel:
+            return await interaction.followup.send("One or more users already have a ticket or routing changed.", ephemeral=True)
         await interaction.followup.send(f"✅ Group ticket created: {channel.mention}")
 
-    @ticket_group.command(name="loadmessages", description="Load recent messages from the user's DM history into this ticket channel.")
+    @ticket_group.command(name="loadmessages", description="Load messages linked to this ticket only.")
     @app_commands.describe(limit="Number of recent messages to load (default 50, max 200).")
     @app_commands.default_permissions(manage_messages=True)
     async def ticket_loadmessages(self, interaction: discord.Interaction, limit: int = 50):
@@ -1219,42 +1384,25 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         if not target_ids:
             return await interaction.response.send_message("❌ This channel is not an active ticket.", ephemeral=True)
 
-        limit = max(1, min(limit, 200))
+        if not await self.is_department_staff(interaction.channel, interaction.user):
+            return await interaction.response.send_message("Department access required.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
-        
-        loaded_count = 0
+        records = await self.config.custom("TICKET_MESSAGE", str(interaction.channel.id)).all()
+        loaded = failed = 0
         for uid in target_ids:
-            user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
-            if not user:
-                continue
-            try:
-                dm_channel = user.dm_channel or await user.create_dm()
-                messages = [m async for m in dm_channel.history(limit=limit, oldest_first=False)]
-                messages.reverse()
-                
-                header_embed = discord.Embed(
-                    title=f"📥 Loaded Messages for {user.name}",
-                    description=f"Showing the last {len(messages)} message(s) from DM history:",
-                    color=discord.Color.blue()
-                )
-                await interaction.channel.send(embed=header_embed)
-                
-                for m in messages:
-                    if m.author.bot and not m.embeds:
-                        continue
-                    embed = discord.Embed(
-                        description=m.content or (m.embeds[0].description if m.embeds else "*[Media/Attachment]*"),
-                        timestamp=m.created_at,
-                        color=discord.Color.blue() if m.author == user else discord.Color.green()
-                    )
-                    embed.set_author(name=m.author.name, icon_url=m.author.display_avatar.url, url=f"https://discord.com/users/{m.author.id}")
+            endpoints = [r["dms"][str(uid)] for r in records.values() if str(uid) in r["dms"]]
+            for endpoint in sorted(endpoints, key=lambda pair: pair[1])[-max(1, min(limit, 200)):]:
+                try:
+                    m = await self._relay_message(*endpoint).fetch()
+                    embed = discord.Embed(description=m.content or (m.embeds[0].description if m.embeds else "[Attachment]"),
+                                          timestamp=m.created_at, color=discord.Color.blue())
+                    embed.set_author(name=m.author.name)
                     files = [await a.to_file() for a in m.attachments]
-                    await interaction.channel.send(embed=embed, files=files)
-                    loaded_count += 1
-            except Exception:
-                pass
-                
-        await interaction.followup.send(f"✅ Successfully loaded {loaded_count} message(s) into the channel.", ephemeral=True)
+                    await interaction.channel.send(embed=embed, files=files, allowed_mentions=NO_MENTIONS)
+                    loaded += 1
+                except discord.HTTPException:
+                    failed += 1
+        await interaction.followup.send(f"Loaded {loaded} linked ticket messages. {failed} unavailable.", ephemeral=True)
 
     @ticket_group.command(name="reply", description="Send a reply message to the ticket user(s).")
     @app_commands.describe(message="The message to send to the user(s).", anonymous="Send anonymously as Support Team?")
@@ -1301,20 +1449,6 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             return await interaction.response.send_message("❌ That user is not part of this group ticket.", ephemeral=True)
 
         await interaction.response.defer(ephemeral=True)
-        class DummyMsg:
-            def __init__(self, channel, author, content, guild, reference, attachments):
-                self.channel = channel
-                self.author = author
-                self.content = content
-                self.guild = guild
-                self.reference = reference
-                self.attachments = attachments
-                self.mentions = []
-                self.role_mentions = []
-            async def delete(self):
-                pass
-
-        dummy = DummyMsg(interaction.channel, interaction.user, message, interaction.guild, None, [])
         sent = await self._execute_staff_reply_action(interaction.channel, interaction.user, message, False, [], specific_target_id=clean_id)
         if not sent:
             return await interaction.followup.send("No reply was delivered. Check ticket access and whether the recipients can receive DMs.", ephemeral=True)
@@ -1325,6 +1459,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
     @ticket_replyto_cmd.autocomplete('user_id')
     async def replyto_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        if not await self.can_reply_to_ticket(interaction.channel, interaction.user):
+            return []
         owner_ids = await self.config.channel(interaction.channel).owner_ids() or []
         choices = []
         for uid in owner_ids:
@@ -1401,25 +1537,17 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         if not esc_role:
             return await interaction.response.send_message("❌ The configured escalation role no longer exists.", ephemeral=True)
 
-        dept_name = await self.config.channel(interaction.channel).department()
-        departments = await self.config.guild(interaction.guild).departments()
-        
-        if isinstance(departments, dict) and dept_name in departments:
-            dept_data = departments[dept_name]
-            old_role_id = dept_data.get("role_id")
-            if old_role_id:
-                old_role = interaction.guild.get_role(old_role_id)
-                if old_role:
-                    await interaction.channel.set_permissions(old_role, view_channel=False, send_messages=False)
-
-        await interaction.channel.set_permissions(esc_role, read_messages=True, send_messages=True)
+        if not await self._route_to_role(interaction, esc_role):
+            return
 
         embed = discord.Embed(
             description=f"🚨 **Ticket Escalated!** Normal department role removed and ticket transferred to {esc_role.mention}.",
             color=discord.Color.red(),
             timestamp=datetime.datetime.now(datetime.timezone.utc)
         )
-        await interaction.response.send_message(embed=embed, ephemeral=silent)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        if not silent:
+            await interaction.channel.send(embed=embed, allowed_mentions=NO_MENTIONS)
 
     @ticket_group.command(name="transfer", description="Move this ticket to another department.")
     @app_commands.describe(department="The name of the department to move this ticket to.", silent="Move silently without notifying user?")
@@ -1441,32 +1569,19 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             options = ", ".join([d.title() for d in departments.keys()]) if isinstance(departments, dict) else "None"
             return await interaction.response.send_message(f"❌ Department not found. Options: `{options}`", ephemeral=True)
 
-        old_dept = await self.config.channel(interaction.channel).department()
-        old_dept_data = departments.get(old_dept) if isinstance(departments, dict) else {}
-        old_role_id = old_dept_data.get("role_id") if isinstance(old_dept_data, dict) else None
-
         dept_data = departments[department]
-        new_role_id = dept_data.get("role_id") if isinstance(dept_data, dict) else None
-
-        if old_role_id:
-            old_role = interaction.guild.get_role(old_role_id)
-            if old_role:
-                await interaction.channel.set_permissions(old_role, view_channel=False, send_messages=False)
-
-        if new_role_id:
-            new_role = interaction.guild.get_role(new_role_id)
-            if new_role:
-                await interaction.channel.set_permissions(new_role, read_messages=True, send_messages=True)
-
+        role = interaction.guild.get_role(dept_data.get("role_id"))
+        if not await self._route_to_role(interaction, role, department):
+            return
         ticket_id = await self.config.channel(interaction.channel).ticket_id() or "UNKNOWN"
-        async with self._relay_lock:
-            await self.config.channel(interaction.channel).department.set(department)
-        
+
         success_embed = discord.Embed(
             description=f"✅ Ticket moved to the **{department.title()}** department.",
             color=discord.Color.orange()
         )
-        await interaction.response.send_message(embed=success_embed, ephemeral=silent)
+        await interaction.followup.send(embed=success_embed, ephemeral=True)
+        if not silent:
+            await interaction.channel.send(embed=success_embed, allowed_mentions=NO_MENTIONS)
 
         if not silent:
             for uid in target_ids:
@@ -1480,12 +1595,12 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                             timestamp=datetime.datetime.now(datetime.timezone.utc)
                         )
                         embed.set_footer(text="A specialized support member will be with you shortly.")
-                        await user.send(embed=embed)
+                        await self._send_ticket_notice(interaction.channel, user, embed)
 
                         dept_embed_dict = dept_data.get("embed") if isinstance(dept_data, dict) else None
                         if dept_embed_dict:
                             custom_greeting_embed = discord.Embed.from_dict(dept_embed_dict)
-                            await user.send(embed=custom_greeting_embed)
+                            await self._send_ticket_notice(interaction.channel, user, custom_greeting_embed)
 
                     except discord.Forbidden:
                         pass
@@ -1495,7 +1610,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
     async def ticket_response_times(self, interaction: discord.Interaction, department: str = None):
         guild = interaction.guild
         staff_guild_id = await self.config.default_guild_id()
-        if guild is None or (staff_guild_id and guild.id != staff_guild_id):
+        if guild is None or guild.id != staff_guild_id:
             return await interaction.response.send_message("Use this command in the staff server.", ephemeral=True)
 
         settings = self.config.guild(guild)
@@ -1571,6 +1686,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         if not target_ids:
             return await interaction.response.send_message("❌ This channel is not an active ticket.", ephemeral=True)
 
+        if len(reason) > 1024:
+            return await interaction.response.send_message("Use a reason of up to 1,024 characters.", ephemeral=True)
         if delay_hours and delay_hours > 0:
             close_time = datetime.datetime.now(datetime.timezone.utc).timestamp() + (delay_hours * 3600)
             
@@ -1595,7 +1712,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                             color=discord.Color.orange(),
                             timestamp=datetime.datetime.now(datetime.timezone.utc)
                         )
-                        await user.send(embed=warning_embed)
+                        await self._send_ticket_notice(interaction.channel, user, warning_embed)
                     except discord.Forbidden:
                         pass
                         
@@ -1607,9 +1724,10 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             embed=discord.Embed(description="🔒 Closing ticket and archiving transcript...", color=discord.Color.red()), 
             ephemeral=True
         )
-        await self._execute_close(
+        closed = await self._execute_close(
             interaction.channel, reason, anonymous, interaction.user.id, private, silent, text_only=text_only
         )
+        await interaction.edit_original_response(content="Ticket closed." if closed else "Ticket kept. Check activity, permissions and archive delivery.", embed=None)
 
     @commands.group(name="modmailset")
     @commands.admin_or_permissions(manage_guild=True)
@@ -1626,6 +1744,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
     @modmailset.command(name="escalationrole")
     async def modmailset_escalationrole(self, ctx, role: discord.Role = None):
+        if role == ctx.guild.default_role:
+            return await ctx.send("Choose a private staff role.")
         if not role:
             await self.config.guild(ctx.guild).escalation_role_id.set(None)
             return await ctx.send("✅ Escalation role cleared.")
@@ -1663,16 +1783,17 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
     @modmailset.command(name="setdefault")
     async def modmailset_setdefault(self, ctx):
-        old_default_id = await self.config.default_guild_id()
-        old_guild = self.bot.get_guild(old_default_id) if old_default_id else None
+        async with self._open_lock:
+            old_default_id = await self.config.default_guild_id()
+            old_guild = self.bot.get_guild(old_default_id) if old_default_id else None
         
-        if old_guild and old_guild != ctx.guild:
-            await self._migrate_tickets_to_new_guild(old_guild, ctx.guild)
-            await self.config.default_guild_id.set(ctx.guild.id)
-            await ctx.send(f"✅ **{ctx.guild.name}** has been established as the staff server destination, and open tickets have been automatically transferred here.")
-        else:
-            await self.config.default_guild_id.set(ctx.guild.id)
-            await ctx.send(f"✅ **{ctx.guild.name}** has been established as the destination server.")
+            if old_guild and old_guild != ctx.guild:
+                await self._migrate_tickets_to_new_guild(old_guild, ctx.guild)
+                await self.config.default_guild_id.set(ctx.guild.id)
+                await ctx.send(f"✅ **{ctx.guild.name}** has been established as the staff server destination, and open tickets have been automatically transferred here.")
+            else:
+                await self.config.default_guild_id.set(ctx.guild.id)
+                await ctx.send(f"✅ **{ctx.guild.name}** has been established as the destination server.")
 
     @modmailset.command(name="logchannel")
     async def modmailset_logchannel(self, ctx, channel: discord.TextChannel):
@@ -1688,12 +1809,21 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
     async def modmailset_department(self, ctx):
         pass
 
+    async def _department_in_use(self, guild, name):
+        return any(
+            data.get("department") == name and (data.get("owner_id") or data.get("owner_ids"))
+            and guild.get_channel(cid)
+            for cid, data in (await self.config.all_channels()).items()
+        )
+
     @modmailset_department.command(name="set")
     async def m_dep_set(self, ctx, name: str, role: discord.Role):
+        if role == ctx.guild.default_role:
+            return await ctx.send("Choose a private staff role.")
         name = name.lower()
-        async with self.config.guild(ctx.guild).departments() as deps:
-            if not isinstance(deps, dict):
-                deps = {}
+        async with self._open_lock, self.config.guild(ctx.guild).departments() as deps:
+            if (deps.get(name) or {}).get("role_id") != role.id and await self._department_in_use(ctx.guild, name):
+                return await ctx.send("Transfer or close the department's open tickets before changing its role.")
             if name not in deps or not isinstance(deps[name], dict):
                 deps[name] = {"role_id": role.id, "emoji": None, "embed": {}}
             else:
@@ -1733,7 +1863,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
     @modmailset_department.command(name="remove")
     async def m_dep_remove(self, ctx, name: str):
         name = name.lower()
-        async with self.config.guild(ctx.guild).departments() as deps:
+        async with self._open_lock, self.config.guild(ctx.guild).departments() as deps:
+            if await self._department_in_use(ctx.guild, name):
+                return await ctx.send("Transfer or close open tickets before removing a department.")
             if isinstance(deps, dict) and name in deps:
                 del deps[name]
                 await ctx.send(f"✅ Department **{name.title()}** has been removed.")

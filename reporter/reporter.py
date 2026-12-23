@@ -1,22 +1,46 @@
+import time
 import discord
 from discord import app_commands
 from redbot.core import commands, Config
 from redbot.core.bot import Red
 
 class ResolveView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, cog):
         super().__init__(timeout=None)
+        self.cog = cog
 
     @discord.ui.button(label="Mark Resolved", style=discord.ButtonStyle.success, custom_id="resolve_report_button")
     async def resolve_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.permissions.manage_messages:
             return await interaction.response.send_message("Manage Messages permission is required.", ephemeral=True)
         await interaction.response.defer()
-        embed = interaction.message.embeds[0]
-        
-        reporter_field = embed.fields[1].value
-        reporter_id = int(reporter_field.split("ID: `")[1].split("`")[0])
-        
+        if await self.cog.bot.cog_disabled_in_guild(self.cog, interaction.guild):
+            return
+        group = self.cog.config.guild(interaction.guild)
+        if interaction.channel_id != await group.report_channel():
+            return await interaction.followup.send("This is no longer the report channel.", ephemeral=True)
+        mid = str(interaction.message.id)
+        async with group.reports() as reports:
+            record = reports.get(mid)
+            if record and record["resolved"]:
+                return await interaction.followup.send("Already resolved.", ephemeral=True)
+            embed = interaction.message.embeds[0].copy()
+            if record is None:
+                # Migrate reports posted before the persistent registry was introduced.
+                try:
+                    reporter_id = int(embed.fields[1].value.split("ID: `")[1].split("`")[0])
+                except (ValueError, IndexError):
+                    return await interaction.followup.send("Unknown report.", ephemeral=True)
+                record = dict(reporter=reporter_id, source=None)
+            reporter_id = record.get("reporter")
+            embed.color = discord.Color.green()
+            embed.title = "✅ Message Reported (Resolved)"
+            embed.set_footer(text=f"Resolved by {interaction.user.display_name}")
+            await interaction.edit_original_response(content=f"Resolved by {interaction.user.mention}", embed=embed, view=None)
+            reports[mid] = dict(record, resolved=True, reporter=None, updated=time.time())
+        if not reporter_id:
+            return
+
         try:
             user = await interaction.client.fetch_user(reporter_id)
             dm_embed = discord.Embed(
@@ -29,21 +53,13 @@ class ResolveView(discord.ui.View):
         except discord.HTTPException:
             pass
 
-        embed.color = discord.Color.green()
-        embed.title = "✅ Message Reported (Resolved)"
-        embed.set_footer(text=f"Resolved by {interaction.user.display_name}")
-        
-        button.disabled = True
-        button.label = "Resolved"
-        
-        await interaction.edit_original_response(content=f"**Resolved by {interaction.user.mention}**", embed=embed, view=self)
-
 
 class ReportModal(discord.ui.Modal):
-    def __init__(self, message: discord.Message, config: Config):
+    def __init__(self, message: discord.Message, cog):
         super().__init__(title="Report Message")
         self.message = message
-        self.config = config
+        self.cog = cog
+        self.config = cog.config
 
         self.extra_info = discord.ui.TextInput(
             label="Additional Information (Optional)",
@@ -91,27 +107,46 @@ class ReportModal(discord.ui.Modal):
             if mod_role:
                 content = mod_role.mention
 
-        try:
-            await report_channel.send(content=content, embed=embed, view=ResolveView())
-            await interaction.followup.send("✅ Thank you. The message has been successfully reported.", ephemeral=True)
-        except discord.Forbidden:
-            await interaction.followup.send("❌ I don't have permission to send messages to the staff report channel.", ephemeral=True)
+        if await self.cog.bot.cog_disabled_in_guild(self.cog, interaction.guild):
+            return
+        async with self.config.guild(interaction.guild).reports() as reports:
+            now = time.time()
+            for key, record in list(reports.items()):
+                if record["resolved"] and now - record["updated"] > 86400:
+                    del reports[key]
+            if any(r["source"] == self.message.id for r in reports.values()):
+                return await interaction.followup.send("Staff already received a report for this message.", ephemeral=True)
+            if any(r["reporter"] == interaction.user.id and now - r["updated"] < 30 for r in reports.values()):
+                return await interaction.followup.send("Wait 30 seconds between reports.", ephemeral=True)
+            try:
+                sent = await report_channel.send(content=content, embed=embed, view=ResolveView(self.cog))
+            except discord.HTTPException:
+                return await interaction.followup.send("Unable to deliver this report. Contact staff.", ephemeral=True)
+            reports[str(sent.id)] = dict(source=self.message.id, reporter=interaction.user.id, updated=now, resolved=False)
+        await interaction.followup.send("Thank you. Staff received your report.", ephemeral=True)
 
 
 class MessageReporter(commands.Cog):
     def __init__(self, bot: Red):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=9483726154, force_registration=True)
-        self.config.register_guild(report_channel=None, mod_role=None)
+        self.config.register_guild(report_channel=None, mod_role=None, reports={})
         
         self.ctx_menu = app_commands.ContextMenu(
             name="Report Message",
             callback=self._report_message,
         )
 
+    async def red_delete_data_for_the_user(self, *, user_id, **kwargs):
+        for gid in await self.config.all_guilds():
+            async with self.config.guild_from_id(gid).reports() as reports:
+                for record in reports.values():
+                    if record.get("reporter") == user_id:
+                        record["reporter"] = None
+
     async def cog_load(self):
         self.bot.tree.add_command(self.ctx_menu)
-        self.bot.add_view(ResolveView())
+        self.bot.add_view(ResolveView(self))
 
     async def cog_unload(self):
         self.bot.tree.remove_command(self.ctx_menu.name, type=self.ctx_menu.type)
@@ -141,4 +176,4 @@ class MessageReporter(commands.Cog):
             await interaction.response.send_message("The report channel has not been set up.", ephemeral=True)
             return
 
-        await interaction.response.send_modal(ReportModal(message, self.config))
+        await interaction.response.send_modal(ReportModal(message, self))

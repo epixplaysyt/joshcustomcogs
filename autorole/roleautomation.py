@@ -1,3 +1,4 @@
+import logging
 from typing import Optional
 import discord
 from redbot.core import commands, Config
@@ -10,6 +11,7 @@ class RoleAutomation(commands.Cog):
         self.config = Config.get_conf(self, identifier=8675309123, force_registration=True)
         
         default_guild = {
+            "configured_by": {},
             "trigger_role": None,
             "replacement_role": None,
             "audit_trigger_role": None,
@@ -17,34 +19,57 @@ class RoleAutomation(commands.Cog):
         }
         self.config.register_guild(**default_guild)
 
+    @staticmethod
+    def _allowed(actor, role):
+        return bool(actor and role and role.is_assignable() and (
+            actor.id == role.guild.owner_id or
+            (actor.guild_permissions.manage_roles and actor.top_role > role)
+        ))
+
+    async def _configure(self, ctx, key, role):
+        if not self._allowed(ctx.author, role):
+            return await ctx.send("Choose a role both you and the bot can manage.")
+        async with self.config.guild(ctx.guild).all() as data:
+            if key in ("trigger_role", "replacement_role"):
+                other = "trigger_role" if key == "replacement_role" else "replacement_role"
+                if data[other] == role.id:
+                    return await ctx.send("Trigger and replacement must be different.")
+            data[key] = role.id
+            data["configured_by"][key] = ctx.author.id
+        await ctx.send(f"Saved {key.replace('_', ' ')} as {role.name}.")
+
+    async def _swap(self, member, trigger, replacement):
+        data = await self.config.guild(member.guild).all()
+        if trigger == replacement:
+            return False
+        for key, role in (("trigger_role", trigger), ("replacement_role", replacement)):
+            actor_id = data["configured_by"].get(key)
+            actor = member.guild.get_member(actor_id) if actor_id else None
+            if (not self._allowed(actor, trigger) or not self._allowed(actor, replacement)
+                    or role.id != data[key]):
+                return False
+        added = replacement not in member.roles
+        if added:
+            await member.add_roles(replacement, reason="Role automation")
+        try:
+            await member.remove_roles(trigger, reason="Role automation")
+        except discord.HTTPException:
+            if added:
+                await member.remove_roles(replacement, reason="Rollback failed role swap")
+            raise
+        return True
+
     @commands.Cog.listener()
-    async def on_member_update(self, before: discord.Member, after: discord.Member):
-        """Listens for role updates and replaces the target role automatically."""
-        if before.roles == after.roles:
+    async def on_member_update(self, before, after):
+        if before.roles == after.roles or await self.bot.cog_disabled_in_guild(self, after.guild):
             return
-
-        guild = after.guild
-        trigger_id = await self.config.guild(guild).trigger_role()
-        replacement_id = await self.config.guild(guild).replacement_role()
-
-        if not trigger_id or not replacement_id:
-            return
-
-        added_roles = [role for role in after.roles if role not in before.roles]
-        
-        for role in added_roles:
-            if role.id == trigger_id:
-                replacement_role = guild.get_role(replacement_id)
-                if not replacement_role:
-                    return
-
-                try:
-                    await after.add_roles(replacement_role, reason="Role Automation: Swap replacement added.")
-                    await after.remove_roles(role, reason="Role Automation: Swap trigger removed.")
-                except discord.Forbidden:
-                    pass  
-                except discord.HTTPException:
-                    pass
+        data = await self.config.guild(after.guild).all()
+        trigger = next((r for r in after.roles if r.id == data["trigger_role"] and r not in before.roles), None)
+        if trigger and data["replacement_role"]:
+            try:
+                await self._swap(after, trigger, after.guild.get_role(data["replacement_role"]))
+            except discord.HTTPException:
+                logging.getLogger(__name__).exception("Failed to swap roles for member %s", after.id)
 
     @commands.hybrid_command(name="updateroles")
     @commands.guild_only()
@@ -84,9 +109,9 @@ class RoleAutomation(commands.Cog):
             return
 
         try:
-            await member.add_roles(replacement_role, reason=f"Manual Role Swap requested by {author.display_name}")
-            await member.remove_roles(trigger_role, reason=f"Manual Role Swap requested by {author.display_name}")
-            
+            if not await self._swap(member, trigger_role, replacement_role):
+                return await ctx.send("An authorized role manager must reconfigure both roles.", ephemeral=True)
+
             if member == author:
                 await ctx.send(f"✅ Successfully updated your roles! Removed **{trigger_role.name}** and added **{replacement_role.name}**.", ephemeral=True)
             else:
@@ -106,26 +131,22 @@ class RoleAutomation(commands.Cog):
     @roleauto.command(name="trigger")
     async def set_trigger(self, ctx: commands.Context, role: discord.Role):
         """Set the role that triggers the swap-out behavior."""
-        await self.config.guild(ctx.guild).trigger_role.set(role.id)
-        await ctx.send(f"✅ Trigger role set to: **{role.name}** ({role.id})")
+        await self._configure(ctx, "trigger_role", role)
 
     @roleauto.command(name="replacement")
     async def set_replacement(self, ctx: commands.Context, role: discord.Role):
         """Set the role that replaces the trigger role."""
-        await self.config.guild(ctx.guild).replacement_role.set(role.id)
-        await ctx.send(f"✅ Replacement role set to: **{role.name}** ({role.id})")
+        await self._configure(ctx, "replacement_role", role)
 
     @roleauto.command(name="audittrigger")
     async def set_audit_trigger(self, ctx: commands.Context, role: discord.Role):
         """Set the role checked during an audit (Role A)."""
-        await self.config.guild(ctx.guild).audit_trigger_role.set(role.id)
-        await ctx.send(f"✅ Audit condition role set to: **{role.name}** ({role.id})")
+        await self._configure(ctx, "audit_trigger_role", role)
 
     @roleauto.command(name="auditrequired")
     async def set_audit_required(self, ctx: commands.Context, role: discord.Role):
         """Set the role required to keep the audit trigger role (Role B)."""
-        await self.config.guild(ctx.guild).audit_required_role.set(role.id)
-        await ctx.send(f"✅ Audit required companion role set to: **{role.name}** ({role.id})")
+        await self._configure(ctx, "audit_required_role", role)
 
     @roleauto.command(name="runaudit")
     async def run_audit(self, ctx: commands.Context):
@@ -143,6 +164,12 @@ class RoleAutomation(commands.Cog):
         if not trigger_role or not required_role:
             return await ctx.send("❌ Error: One or both configured audit roles no longer exist in this server.")
 
+        if not self._allowed(ctx.author, trigger_role) or not self._allowed(ctx.author, required_role):
+            return await ctx.send("You and the bot must be able to manage both audit roles.")
+        if not guild.chunked:
+            await guild.chunk()
+        if not guild.chunked:
+            return await ctx.send("Member list incomplete. Audit cancelled.")
         status_msg = await ctx.send("🔄 Scanning server members and adjusting roles. This may take a moment...")
         
         removed_count = 0

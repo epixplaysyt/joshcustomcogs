@@ -44,6 +44,7 @@ def make_cog(monkeypatch, tmp_path):
             get_user=Mock(return_value=None), fetch_user=AsyncMock(), get_guild=Mock(),
             get_channel=Mock(return_value=None), guilds=[], users=[], owner_ids=set(),
             is_owner=AsyncMock(return_value=False), is_admin=AsyncMock(return_value=False),
+            wait_until_red_ready=AsyncMock(), cog_disabled_in_guild=AsyncMock(return_value=False), get_cog=Mock(return_value=None),
             add_view=Mock(), user=SimpleNamespace(id=999, name='Bot', display_avatar=SimpleNamespace(url='https://example.com/avatar.png')),
         )
         cog = getattr(importlib.import_module(module), COGS[module])(bot)
@@ -129,7 +130,9 @@ async def test_tempban_expires_without_appeal_link(make_cog, duration, appealabl
     g.unban = AsyncMock()
     cog.bot.get_guild.return_value = g
     cog.bot.get_user.return_value = SimpleNamespace(id=42)
-    await cog.config.guild(g).pending_appeals.set([dict(user_id=42, timestamp=0, hold_seconds=duration, hold_days=14, appealable=appealable)])
+    g.fetch_ban = AsyncMock(return_value=SimpleNamespace(reason="Tagged ban"))
+    await cog.config.guild(g).punishment_records.set({"case": dict(status="active", ban_reason="Tagged ban")})
+    await cog.config.guild(g).pending_appeals.set([dict(punishment_id="case", user_id=42, timestamp=0, hold_seconds=duration, hold_days=14, appealable=appealable)])
     await cog.appeal_notifier.coro(cog)
     g.unban.assert_awaited_once()
     assert await cog.config.guild(g).pending_appeals() == []
@@ -215,4 +218,4 @@ async def test_guess_restart_restores_active_session(make_cog):
     cog = make_cog('guesses.guesses')
     await cog.config.guild(guild()).set_raw('active_session', value=dict(answer='answer', auto_mark=True, regular_cd=120, winner_cd=30))
     await cog.cog_load()
-    assert cog.is_active and cog.session_answer == 'answer'
+    assert cog.sessions and cog.sessions[1]["answer"] == 'answer'

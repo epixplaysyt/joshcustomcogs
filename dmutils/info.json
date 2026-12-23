@@ -5,5 +5,6 @@
     "name": "DMUtils",
     "short": "Staff DM utilities and custom embeds.",
     "tags": ["utility", "dm", "moderation", "embeds"],
-    "requirements": []
+    "requirements": [],
+    "end_user_data_statement": "Stores recipient and staff IDs, names, initial staff messages and prize receipts until removed. Live sessions expire after 24 hours or on restart."
 }

@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "MessageReporter",
+    "short": "Route reports to moderators and notify reporters of resolution.",
+    "description": "Route reports to moderators and notify reporters of resolution.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Stores source and report IDs and reporter ID until resolution or account deletion. Resolved reports are pruned on subsequent submissions after one day."
+}

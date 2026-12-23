@@ -133,7 +133,7 @@ class ModmailerViewer(commands.Cog):
         settings = await self.config.all()
         guild = self.bot.get_guild(settings["staff_guild"])
         channel = guild.get_channel(settings["archive_channel"]) if guild else None
-        if not channel:
+        if not channel or await self.bot.cog_disabled_in_guild(self, guild):
             raise web.HTTPServiceUnavailable(text="The staff archive channel is unavailable.")
         try:
             member = await guild.fetch_member(user_id)
@@ -229,19 +229,36 @@ class ModmailerViewer(commands.Cog):
         settings = await self.config.all()
         guild = self.bot.get_guild(settings["staff_guild"])
         channel = guild.get_channel(settings["archive_channel"]) if guild else None
-        if not channel:
+        if not channel or await self.bot.cog_disabled_in_guild(self, guild):
             return
+        missing = await self.get_store().ids(channel.id)
         after = discord.utils.utcnow() - datetime.timedelta(days=28)
         try:
             async for message in channel.history(limit=None, after=after, oldest_first=True):
                 attachment = self.transcript_attachment(message)
-                if attachment and attachment.size <= MAX_ARCHIVE and not await self.get_store().get(channel.id, message.id):
+                if attachment and message.id in missing:
+                    missing.remove(message.id)
+                    continue
+                if attachment and attachment.size <= MAX_ARCHIVE:
                     try:
                         await self.save_message(channel.id, message, attachment)
                     except discord.HTTPException:
                         continue
         except discord.HTTPException:
             return
+
+        # Only reconcile after a complete history scan.
+        await self.get_store().discard(channel.id, missing)
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload):
+        if payload.channel_id == await self.config.archive_channel():
+            await self.get_store().discard(payload.channel_id, [payload.message_id])
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload):
+        if payload.channel_id == await self.config.archive_channel():
+            await self.get_store().discard(payload.channel_id, payload.message_ids)
 
     async def save_message(self, channel_id, message, attachment):
         created = getattr(message, "created_at", discord.utils.utcnow()).timestamp()
@@ -257,6 +274,8 @@ class ModmailerViewer(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, message):
         if not message.guild or message.channel.id != await self.config.archive_channel() or message.guild.id != await self.config.staff_guild():
+            return
+        if await self.bot.cog_disabled_in_guild(self, message.guild):
             return
         attachment = self.transcript_attachment(message)
         if attachment and attachment.size <= MAX_ARCHIVE:
@@ -326,7 +345,7 @@ class ModmailerViewer(commands.Cog):
                     files = [item for item in archive.infolist() if re.fullmatch(r"transcript_[A-Za-z0-9_-]+\.html", item.filename)]
                     if len(files) != 1 or files[0].file_size > MAX_ARCHIVE:
                         raise ValueError()
-                    data = archive.read(files[0])
+                    data = await asyncio.to_thread(archive.read, files[0])
             except (zipfile.BadZipFile, ValueError, RuntimeError):
                 raise web.HTTPBadRequest(text="Unsupported transcript archive.")
         html = data.decode("utf-8", errors="replace")

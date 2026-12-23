@@ -1,5 +1,7 @@
 import datetime
 import re
+import logging
+from redbot.core.utils.chat_formatting import pagify
 import aiohttp
 import discord
 from discord.ext import tasks
@@ -39,10 +41,11 @@ class WordleGuessModal(discord.ui.Modal, title="Submit Your Wordle Guess"):
         required=True
     )
 
-    def __init__(self, cog, user_id):
+    def __init__(self, cog, user_id, puzzle):
         super().__init__()
         self.cog = cog
         self.user_id = user_id
+        self.puzzle = puzzle
 
     async def on_submit(self, interaction: discord.Interaction):
         guess = self.guess_input.value.strip().upper()
@@ -53,20 +56,21 @@ class WordleGuessModal(discord.ui.Modal, title="Submit Your Wordle Guess"):
             return
         
         await interaction.response.defer()
-        await self.cog.process_guess(interaction, self.user_id, guess)
+        await self.cog.process_guess(interaction, self.user_id, guess, self.puzzle)
 
 class WordleDMView(discord.ui.View):
-    def __init__(self, cog, user_id, completed=False):
+    def __init__(self, cog, user_id, puzzle, completed=False):
         super().__init__(timeout=None)
         self.cog = cog
         self.user_id = user_id
+        self.puzzle = puzzle
 
         guess_button = discord.ui.Button(
             label="Make a Guess" if not completed else "Completed for Today!",
             style=discord.ButtonStyle.primary if not completed else discord.ButtonStyle.secondary,
             emoji="✍️" if not completed else "✅",
             disabled=completed,
-            custom_id=f"wordle_guess_btn_{user_id}"
+            custom_id=f"wordle:{user_id}:{puzzle[0]}:{puzzle[1]}:{puzzle[2]}"
         )
         guess_button.callback = self.on_guess_click
         self.add_item(guess_button)
@@ -76,7 +80,7 @@ class WordleDMView(discord.ui.View):
             await interaction.response.send_message("This is not your game session.", ephemeral=True)
             return
 
-        modal = WordleGuessModal(self.cog, self.user_id)
+        modal = WordleGuessModal(self.cog, self.user_id, self.puzzle)
         await interaction.response.send_modal(modal)
 
 class TransportWordle(commands.Cog):
@@ -89,7 +93,8 @@ class TransportWordle(commands.Cog):
             "secret_word": "METRO",
             "word_date": "",
             "validate_word": True,
-            "last_processed_date": ""
+            "games": {},
+            "revision": 0
         }
         default_user = {
             "date": "",
@@ -106,8 +111,19 @@ class TransportWordle(commands.Cog):
         self.daily_check.start()
 
     async def cog_load(self):
-        for user_id, data in (await self.config.all_users()).items():
-            self.bot.add_view(WordleDMView(self, int(user_id), completed=data.get("completed", False)))
+        today = self.get_today_string()
+        for gid, data in (await self.config.all_guilds()).items():
+            puzzle = (gid, today, data["revision"])
+            for uid, game in data["games"].get(today, {}).items():
+                if not game["completed"]:
+                    self.bot.add_view(WordleDMView(self, int(uid), puzzle))
+
+    async def red_delete_data_for_the_user(self, *, user_id, **kwargs):
+        await self.config.user_from_id(user_id).clear()
+        for gid in await self.config.all_guilds():
+            async with self.config.guild_from_id(gid).games() as games:
+                for day in games.values():
+                    day.pop(str(user_id), None)
 
     def cog_unload(self):
         self.daily_check.cancel()
@@ -115,94 +131,56 @@ class TransportWordle(commands.Cog):
     def get_today_string(self):
         return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
-    async def check_word_exists(self, word: str) -> bool:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f"https://api.dictionaryapi.dev/api/v2/entries/en/{word.lower()}") as resp:
-                return resp.status == 200
+    async def check_word_exists(self, word):
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+                async with session.get(f"https://api.dictionaryapi.dev/api/v2/entries/en/{word.lower()}") as resp:
+                    if resp.status in (200, 404):
+                        return resp.status == 200
+        except (aiohttp.ClientError, TimeoutError):
+            pass
+        return None
 
     @tasks.loop(minutes=30)
     async def daily_check(self):
         today = self.get_today_string()
         for guild in self.bot.guilds:
-            last_proc = await self.config.guild(guild).last_processed_date()
-            if not last_proc:
-                await self.config.guild(guild).last_processed_date.set(today)
+            if await self.bot.cog_disabled_in_guild(self, guild):
                 continue
-            
-            if last_proc != today:
-                yesterday = last_proc
-                results_channel_id = await self.config.guild(guild).results_channel_id()
-                results_channel = guild.get_channel(results_channel_id) if results_channel_id else None
-                
-                all_users = await self.config.all_users()
-                winners = []
-                unfinished = []
-                
-                for user_id_str, user_data in all_users.items():
-                    if user_data.get("date") == yesterday:
-                        user_id = int(user_id_str)
-                        if user_data.get("completed") and user_data.get("won"):
-                            start = user_data.get("start_time")
-                            finish = user_data.get("finish_time")
-                            duration = (finish - start) if (start and finish) else 999999
-                            guesses_count = len(user_data.get("guesses", []))
-                            winners.append({
-                                "user_id": user_id,
-                                "guesses": guesses_count,
-                                "duration": duration,
-                                "results": user_data.get("results", [])
-                            })
-                        elif not user_data.get("completed") and len(user_data.get("guesses", [])) > 0:
-                            unfinished.append({
-                                "user_id": user_id,
-                                "results": user_data.get("results", [])
-                            })
-                
-                if results_channel:
-                    if winners:
-                        winners.sort(key=lambda x: (x["guesses"], x["duration"]))
-                        lb_desc = ""
-                        for idx, w in enumerate(winners, 1):
-                            member = guild.get_member(w["user_id"])
-                            name = member.display_name if member else f"User {w['user_id']}"
-                            mins = int(w["duration"] // 60)
-                            secs = int(w["duration"] % 60)
-                            time_str = f"{mins}m {secs}s" if mins > 0 else f"{secs}s"
-                            lb_desc += f"{idx}. **{name}** - {w['guesses']}/6 guesses ({time_str})\n"
-                        
-                        lb_embed = discord.Embed(
-                            title=f"Transport Wordle Leaderboard - {yesterday}",
-                            description=lb_desc,
-                            color=discord.Color.gold()
-                        )
-                        await results_channel.send(embed=lb_embed)
-                    
-                    for unfin in unfinished:
-                        member = guild.get_member(unfin["user_id"])
-                        name = member.display_name if member else f"User {unfin['user_id']}"
-                        results_text = "\n".join(unfin["results"])
-                        public_embed = discord.Embed(
-                            title=f"Transport Wordle Result - Unfinished - {name}",
-                            description=f"Score: X/6\n\n{results_text}",
-                            color=discord.Color.dark_grey()
-                        )
-                        public_embed.set_footer(text=f"Date: {yesterday}")
-                        await results_channel.send(embed=public_embed)
-                
-                await self.config.guild(guild).last_processed_date.set(today)
+            group = self.config.guild(guild)
+            channel = guild.get_channel(await group.results_channel_id())
+            for date, games in (await group.games()).items():
+                if date >= today:
+                    continue
+                try:
+                    if channel:
+                        await self._publish_day(guild, channel, date, games)
+                except discord.HTTPException:
+                    logging.getLogger(__name__).exception("Wordle results failed for %s", guild.id)
+                    continue
+                async with group.games() as saved:
+                    saved.pop(date, None)
 
-        all_users = await self.config.all_users()
-        for user_id_str, user_data in all_users.items():
-            if user_data.get("date") and user_data.get("date") != today:
-                await self.config.user_from_id(int(user_id_str)).set({
-                    "date": today,
-                    "guesses": [],
-                    "results": [],
-                    "completed": False,
-                    "won": False,
-                    "start_time": None,
-                    "finish_time": None
-                })
+    async def _publish_day(self, guild, channel, date, games):
+        winners = []
+        unfinished = []
+        for uid, game in games.items():
+            member = guild.get_member(int(uid))
+            if not member or not game["guesses"]:
+                continue
+            if game["won"]:
+                elapsed = int(game["finish_time"] - game["start_time"])
+                winners.append((len(game["guesses"]), elapsed, member.display_name))
+            elif not game["completed"]:
+                unfinished.append(member.display_name + "\n" + "\n".join(game["results"]))
+        lines = [
+            f"{rank}. **{name}** — {count}/6 ({elapsed // 60}m {elapsed % 60}s)"
+            for rank, (count, elapsed, name) in enumerate(sorted(winners), 1)
+        ]
+        for label, rows in (("Leaderboard", lines), ("Unfinished", unfinished)):
+            for page in pagify("\n".join(rows), page_length=4000):
+                if page:
+                    await channel.send(embed=discord.Embed(title=f"Transport Wordle {label} — {date}", description=page))
 
     @daily_check.before_loop
     async def before_daily_check(self):
@@ -259,9 +237,12 @@ class TransportWordle(commands.Cog):
 
     async def apply_set_word(self, ctx, word, validate, interaction=None):
         today = self.get_today_string()
-        await self.config.guild(ctx.guild).secret_word.set(word)
-        await self.config.guild(ctx.guild).word_date.set(today)
-        await self.config.guild(ctx.guild).validate_word.set(validate)
+        group = self.config.guild(ctx.guild)
+        async with group.games.get_lock(), group.all() as data:
+            if data["secret_word"] != word:
+                data["games"].pop(today, None)
+                data["revision"] += 1
+            data.update(secret_word=word, word_date=today, validate_word=validate)
 
         msg = f"Today's transport Wordle word has been set to **{word}** (Dictionary Validation: {'Enabled' if validate else 'Disabled'})."
         if interaction:
@@ -278,8 +259,14 @@ class TransportWordle(commands.Cog):
     @commands.hybrid_command(name="setwordle")
     @commands.admin_or_permissions(manage_guild=True)
     async def setwordle(self, ctx: commands.Context, word: str, validate: bool = True):
+        if not ctx.interaction:
+            try:
+                await ctx.message.delete()
+            except discord.HTTPException:
+                pass
+            return await ctx.send("Use /setwordle privately to set the answer.", delete_after=10)
         word = word.strip().upper()
-        if len(word) != 5 or not word.isalpha():
+        if not re.fullmatch("[A-Z]{5}", word):
             msg = "Word must be exactly 5 alphabetic letters (e.g. `RAILS`, `DEPOT`)."
             if ctx.interaction:
                 await ctx.interaction.response.send_message(msg, ephemeral=True)
@@ -287,28 +274,16 @@ class TransportWordle(commands.Cog):
                 await ctx.send(msg, ephemeral=True)
             return
 
-        today = self.get_today_string()
-        current_date = await self.config.guild(ctx.guild).word_date()
-        current_word = await self.config.guild(ctx.guild).secret_word()
-
-        if current_date == today and current_word:
-            view = SetWordOverrideView(self, ctx, word, validate)
-            content = f"A word (**{current_word}**) is already active for today! Do you want to overwrite it?"
-            if ctx.interaction:
-                await ctx.interaction.response.send_message(content, view=view, ephemeral=True)
-            else:
-                await ctx.send(content, view=view, ephemeral=True)
-            return
-
+        await ctx.defer(ephemeral=True)
         if validate:
             exists = await self.check_word_exists(word)
+            if exists is None:
+                return await ctx.send("Dictionary unavailable. Try again later.", ephemeral=True)
             if not exists:
-                msg = f"**{word}** was not found in the dictionary API. Set validation to false if this is an intentional custom word."
-                if ctx.interaction:
-                    await ctx.interaction.response.send_message(msg, ephemeral=True)
-                else:
-                    await ctx.send(msg, ephemeral=True)
-                return
+                return await ctx.send("Unknown word. Disable validation for a custom answer.", ephemeral=True)
+        if await self.config.guild(ctx.guild).word_date() == self.get_today_string():
+            view = SetWordOverrideView(self, ctx, word, validate)
+            return await ctx.send("Replacing today's answer resets current attempts. Continue?", view=view, ephemeral=True)
 
         await self.apply_set_word(ctx, word, validate)
 
@@ -318,36 +293,35 @@ class TransportWordle(commands.Cog):
         await self.config.guild(ctx.guild).results_channel_id.set(channel.id)
         await ctx.send(f"Wordle results channel set to {channel.mention}.", ephemeral=True)
 
+    def _new_game(self, today):
+        return dict(date=today, guesses=[], results=[], completed=False, won=False,
+                    start_time=discord.utils.utcnow().timestamp(), finish_time=None)
+
     @commands.hybrid_command(name="wordle")
+    @commands.guild_only()
     async def wordle(self, ctx: commands.Context):
         today = self.get_today_string()
-        user_config = self.config.user(ctx.author)
-        user_data = await user_config.all()
-
-        current_time = datetime.datetime.now(datetime.timezone.utc).timestamp()
-
-        if user_data["date"] != today:
-            user_data = {
-                "date": today,
-                "guesses": [],
-                "results": [],
-                "completed": False,
-                "won": False,
-                "start_time": current_time,
-                "finish_time": None
-            }
-            await user_config.set(user_data)
-        elif not user_data.get("start_time"):
-            user_data["start_time"] = current_time
-            await user_config.set(user_data)
-
+        group = self.config.guild(ctx.guild)
+        uid = str(ctx.author.id)
+        async with group.games() as games:
+            puzzle = (ctx.guild.id, today, await group.revision())
+            day = games.setdefault(today, {})
+            if uid not in day:
+                legacy = await self.config.user(ctx.author).all()
+                mutual = [g.id for g in self.bot.guilds if g.get_member(ctx.author.id)]
+                if legacy["date"] == today and mutual == [ctx.guild.id] and not puzzle[2]:
+                    day[uid] = legacy
+                else:
+                    day[uid] = self._new_game(today)
+            user_data = day[uid]
+        await self.config.user(ctx.author).clear()
         embed = self.build_embed(user_data)
-        view = WordleDMView(self, ctx.author.id, completed=user_data["completed"])
+        view = WordleDMView(self, ctx.author.id, puzzle, completed=user_data["completed"])
 
         try:
             dm_channel = await ctx.author.create_dm()
             await dm_channel.send(
-                content="Here is your active Wordle game! Click the button below to submit a guess.",
+                content=f"Wordle for {ctx.guild.name} • {today} UTC",
                 embeds=[embed],
                 view=view
             )
@@ -362,67 +336,45 @@ class TransportWordle(commands.Cog):
             else:
                 await ctx.send(error_msg)
 
-    async def process_guess(self, interaction: discord.Interaction, user_id: int, guess: str):
-        today = self.get_today_string()
-        user = self.bot.get_user(user_id)
-        if not user:
-            return
-
-        user_config = self.config.user(user)
-        user_data = await user_config.all()
-
-        if user_data.get("date") != today:
-            user_data = {"date": today, "guesses": [], "results": [], "completed": False, "won": False, "start_time": datetime.datetime.now(datetime.timezone.utc).timestamp(), "finish_time": None}
-
-        if user_data["completed"]:
-            await interaction.followup.send("You have already finished today's Wordle!", ephemeral=True)
-            return
-
-        guild_id = interaction.guild_id
-        secret_word = "METRO"
-        validate_word = True
-        guild = None
-        if guild_id:
-            guild = self.bot.get_guild(guild_id)
-            if guild:
-                secret_word = await self.config.guild(guild).secret_word()
-                validate_word = await self.config.guild(guild).validate_word()
-        else:
-            for g in self.bot.guilds:
-                if g.get_member(user_id):
-                    secret_word = await self.config.guild(g).secret_word()
-                    validate_word = await self.config.guild(g).validate_word()
-                    guild_id = g.id
-                    guild = g
-                    break
-
-        if validate_word:
+    async def process_guess(self, interaction, user_id, guess, puzzle):
+        guild_id, today, revision = puzzle
+        guild = self.bot.get_guild(guild_id)
+        user = guild and guild.get_member(user_id)
+        if not user or interaction.user.id != user_id or await self.bot.cog_disabled_in_guild(self, guild):
+            return await interaction.followup.send("Game unavailable.", ephemeral=True)
+        group = self.config.guild(guild)
+        if await group.validate_word():
             exists = await self.check_word_exists(guess)
+            if exists is None:
+                return await interaction.followup.send("Dictionary unavailable. Try again later.", ephemeral=True)
             if not exists:
-                await interaction.followup.send(f"**{guess}** is not a recognized word in the dictionary.", ephemeral=True)
-                return
+                return await interaction.followup.send("Unknown word.", ephemeral=True)
+        async with group.games() as games:
+            user_data = games.get(today, {}).get(str(user_id))
+            if today != self.get_today_string() or revision != await group.revision() or not user_data:
+                return await interaction.followup.send("Puzzle changed. Use /wordle to open the current game.", ephemeral=True)
+            if user_data["completed"]:
+                return await interaction.followup.send("Already completed.", ephemeral=True)
+            secret_word = await group.secret_word()
+            if not user_data.get("start_time"):
+                user_data["start_time"] = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            feedback = self.evaluate_guess(guess, secret_word)
+            user_data["guesses"].append(guess)
+            user_data["results"].append(feedback)
 
-        if not user_data.get("start_time"):
-            user_data["start_time"] = datetime.datetime.now(datetime.timezone.utc).timestamp()
-        feedback = self.evaluate_guess(guess, secret_word)
-        user_data["guesses"].append(guess)
-        user_data["results"].append(feedback)
+            current_time = datetime.datetime.now(datetime.timezone.utc).timestamp()
 
-        current_time = datetime.datetime.now(datetime.timezone.utc).timestamp()
-
-        if guess == secret_word:
-            user_data["completed"] = True
-            user_data["won"] = True
-            user_data["finish_time"] = current_time
-        elif len(user_data["guesses"]) >= 6:
-            user_data["completed"] = True
-            user_data["won"] = False
-            user_data["finish_time"] = current_time
-
-        await user_config.set(user_data)
+            if guess == secret_word:
+                user_data["completed"] = True
+                user_data["won"] = True
+                user_data["finish_time"] = current_time
+            elif len(user_data["guesses"]) >= 6:
+                user_data["completed"] = True
+                user_data["won"] = False
+                user_data["finish_time"] = current_time
 
         embed = self.build_embed(user_data)
-        view = WordleDMView(self, user_id, completed=user_data["completed"])
+        view = WordleDMView(self, user_id, puzzle, completed=user_data["completed"])
 
         await interaction.message.edit(embeds=[embed], view=view)
         await interaction.followup.send(f"Guess registered: **{guess}**", ephemeral=True)

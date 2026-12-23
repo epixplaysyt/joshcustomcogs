@@ -184,7 +184,8 @@ async def test_message_ban_keeps_class_three_approval_and_evidence_link(make_cog
 
 
 @pytest.mark.asyncio
-async def test_cog_registers_and_removes_message_menu(make_cog):
+async def test_cog_registers_and_removes_message_menu(make_cog, monkeypatch):
+    monkeypatch.setattr("AdvancedMod.advmod.modlog.register_casetypes", AsyncMock())
     cog = make_cog("AdvancedMod.advmod")
     cog.bot.tree = Mock()
     await cog.cog_load()
@@ -427,6 +428,7 @@ async def test_warning_history_only_links_log_for_readers_and_hides_capture(make
     ctx = Obj(guild=server, author=i.user, send=AsyncMock())
 
     await cog.warn.callback(cog, ctx, member, "Spam", proof_link=snapshot_message(message))
+    ctx.interaction = i
     stored = await cog.config.member_from_ids(server.id, member.id).warnings()
     assert stored[0]["evidence_log"] == {"channel": 701, "message": 702}
     assert message.content in stored[0]["proof"]

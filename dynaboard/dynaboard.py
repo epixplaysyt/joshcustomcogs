@@ -1,6 +1,6 @@
 import discord
 from redbot.core import commands, Config
-from discord import app_commands
+from copy import deepcopy
 
 class EmbedBuilderModal(discord.ui.Modal):
     def __init__(self, view, title="Edit Board Info"):
@@ -79,6 +79,7 @@ class BuilderActionView(discord.ui.View):
         self.ctx = ctx
         self.message = None
         
+        self.original = deepcopy(existing_data)
         if existing_data:
             self.board_data = existing_data
             self.original_name = existing_data.get("name")
@@ -99,14 +100,7 @@ class BuilderActionView(discord.ui.View):
         )
 
     def generate_embed(self):
-        embed = discord.Embed(
-            title=self.board_data["title"],
-            description=self.board_data["embed_description"],
-            color=self.board_data["color"]
-        )
-        for field in self.board_data.get("fields", []):
-            embed.add_field(name=field["name"], value=field["value"], inline=field.get("inline", False))
-        return embed
+        return self.cog.render(self.board_data)
 
     async def update_message(self, interaction: discord.Interaction):
         embed = self.generate_embed()
@@ -134,6 +128,10 @@ class BuilderActionView(discord.ui.View):
         if len(self.generate_embed()) > 6000:
             return await interaction.response.send_message("The embed exceeds 6,000 characters.", ephemeral=True)
         async with self.cog.config.guild(self.ctx.guild).boards() as boards:
+            if self.original_name and boards.get(self.original_name) != self.original:
+                return await interaction.response.send_message("This board changed. Reopen the builder.", ephemeral=True)
+            if self.board_data["name"] != self.original_name and self.board_data["name"] in boards:
+                return await interaction.response.send_message("That board name is already in use.", ephemeral=True)
             if self.original_name is None and self.board_data["name"] not in boards and len(boards) >= 25:
                 return await interaction.response.send_message("A maximum of 25 boards can be published.", ephemeral=True)
             # If renamed, delete the old entry
@@ -148,6 +146,7 @@ class BuilderActionView(discord.ui.View):
             
         await interaction.response.edit_message(content="✅ **Board saved successfully!**", embed=self.generate_embed(), view=self)
         self.stop()
+        await self.cog.refresh(self.ctx.guild, self.original_name, self.board_data["name"])
 
 class DynamicBoardSelect(discord.ui.Select):
     def __init__(self, boards: dict, cog=None):
@@ -190,10 +189,40 @@ class InfoBoard(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=8374928374, force_registration=True)
-        self.config.register_guild(boards={})
+        self.config.register_guild(boards={}, published={})
 
     async def cog_load(self):
         self.bot.add_view(DynamicBoardView({}, self))
+
+    @staticmethod
+    def render(data):
+        embed = discord.Embed(title=data.get("title"), description=data.get("embed_description"), color=data.get("color"))
+        for field in data.get("fields", []):
+            embed.add_field(name=field["name"], value=field["value"], inline=field.get("inline", False))
+        return embed
+
+    async def refresh(self, guild, old_name=None, new_name=None):
+        group = self.config.guild(guild)
+        async with group.published() as posts:
+            boards = await group.boards()
+            for mid, post in list(posts.items()):
+                channel = guild.get_channel_or_thread(post["channel"])
+                if not channel:
+                    continue
+                if post["name"] == old_name:
+                    post["name"] = new_name
+                if post["name"] not in boards:
+                    post["name"] = next(iter(boards), None)
+                try:
+                    await channel.get_partial_message(int(mid)).edit(
+                        content=None if boards else "No boards available.",
+                        embed=self.render(boards[post["name"]]) if boards else None,
+                        view=DynamicBoardView(boards, self) if boards else None,
+                    )
+                except discord.NotFound:
+                    del posts[mid]
+                except discord.HTTPException:
+                    continue
 
     @commands.group(name="infoboard", aliases=["ib"])
     @commands.guild_only()
@@ -242,6 +271,8 @@ class InfoBoard(commands.Cog):
             else:
                 await ctx.send(f"❌ Board `{board_name}` not found.")
 
+        await self.refresh(ctx.guild)
+
     @infoboard.command(name="spawn")
     async def ib_spawn(self, ctx, *, starting_board: str):
         """
@@ -257,18 +288,9 @@ class InfoBoard(commands.Cog):
             options = ", ".join([f"`{n}`" for n in boards.keys()])
             return await ctx.send(f"❌ Starting board not found. Available options: {options}")
 
-        data = boards[starting_board]
-        
-        embed = discord.Embed(
-            title=data.get("title", ""),
-            description=data.get("embed_description", ""),
-            color=data.get("color", discord.Color.blue().value)
-        )
-        for field in data.get("fields", []):
-            embed.add_field(name=field["name"], value=field["value"], inline=field.get("inline", False))
-
-        view = DynamicBoardView(boards, self)
-        await ctx.send(embed=embed, view=view)
+        msg = await ctx.send(embed=self.render(boards[starting_board]), view=DynamicBoardView(boards, self))
+        async with self.config.guild(ctx.guild).published() as posts:
+            posts[str(msg.id)] = dict(channel=ctx.channel.id, name=starting_board)
 
 async def setup(bot):
     await bot.add_cog(InfoBoard(bot))

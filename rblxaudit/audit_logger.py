@@ -1,3 +1,7 @@
+import logging
+import time
+import json
+import hashlib
 import aiohttp
 import discord
 from redbot.core import commands, Config
@@ -22,11 +26,13 @@ class AuditLogger(commands.Cog):
             "group_id": None,
             "log_channel_id": None,
             "max_safe_rank": 250,
+            "last_log_keys": [],
             "last_log_time": None
         }
         self.config.register_guild(**default_guild)
         
-        self.session = aiohttp.ClientSession()
+        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        self.role_refresh = {}
         self.group_roles = {} 
         self.log_loop.start()
 
@@ -37,6 +43,8 @@ class AuditLogger(commands.Cog):
     @commands.Cog.listener()
     async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
         guild = entry.guild
+        if await self.bot.cog_disabled_in_guild(self, guild):
+            return
         config = self.config.guild(guild)
         channel_id = await config.log_channel_id()
         
@@ -121,6 +129,8 @@ class AuditLogger(commands.Cog):
         await self.bot.wait_until_ready()
         
         for guild in self.bot.guilds:
+            if await self.bot.cog_disabled_in_guild(self, guild):
+                continue
             channel = None
             try:
                 config = self.config.guild(guild)
@@ -137,7 +147,7 @@ class AuditLogger(commands.Cog):
                 if not channel:
                     continue
 
-                if group_id not in self.group_roles:
+                if group_id not in self.group_roles or time.monotonic() >= self.role_refresh.get(group_id, 0):
                     roles_url = f"https://groups.roblox.com/v1/groups/{group_id}/roles"
                     async with self.session.get(roles_url) as resp:
                         if resp.status == 200:
@@ -146,6 +156,7 @@ class AuditLogger(commands.Cog):
                             for role in data.get("roles", []):
                                 roles[role["id"]] = role.get("rank", 0)
                             self.group_roles[group_id] = roles
+                            self.role_refresh[group_id] = time.monotonic() + 300
                         else:
                             continue
 
@@ -153,107 +164,115 @@ class AuditLogger(commands.Cog):
                 headers = {"x-api-key": api_key}
                 
                 last_log_time = parse_isodate(last_log_time_str) if last_log_time_str else None
+                delivered = set(await config.last_log_keys())
                 new_logs = []
                 cursor = None
                 while True:
                     params = {"limit": 100, "sortOrder": "Desc"}
                     if cursor:
                         params["cursor"] = cursor
-                    async with self.session.get(url, headers=headers, params=params) as resp:
+                    async with self.session.get(url, headers=headers, params=params, allow_redirects=False) as resp:
                         resp.raise_for_status()
                         data = await resp.json()
                     reached_previous = False
                     for item in data.get("data", []):
                         created_at = parse_isodate(item.get("created"))
-                        if last_log_time and created_at and created_at <= last_log_time:
+                        if not created_at:
+                            continue
+                        if last_log_time and created_at < last_log_time:
                             reached_previous = True
                             break
-                        new_logs.append(item)
+                        key = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+                        if created_at != last_log_time or key not in delivered:
+                            new_logs.append((created_at, key, item))
                     next_cursor = data.get("nextPageCursor")
-                    if reached_previous or not next_cursor or next_cursor == cursor:
+                    if not last_log_time or reached_previous or not next_cursor or next_cursor == cursor:
                         break
                     cursor = next_cursor
 
                 if not new_logs:
                     continue
                     
-                newest_time = new_logs[0].get("created")
-                
-                for log in reversed(new_logs):
-                    await self.process_roblox_log(channel, log, group_id, max_safe_rank)
-                await config.last_log_time.set(newest_time)
+                for created_at, key, item in reversed(new_logs):
+                    if created_at != last_log_time:
+                        delivered.clear()
+                    if key in delivered:
+                        continue
+                    if await config.group_id() != group_id:
+                        break
+                    await self.process_roblox_log(channel, item, group_id, max_safe_rank)
+                    delivered.add(key)
+                    last_log_time = created_at
+                    async with config.all() as state:
+                        if state["group_id"] != group_id:
+                            break
+                        state.update(last_log_time=item["created"], last_log_keys=list(delivered))
 
-            except Exception as e:
-                if channel:
-                    try:
-                        await channel.send(f"⚠️ **[RobloxAuditLogger] Loop Error:** `{str(e)}`")
-                    except discord.HTTPException:
-                        pass
+            except Exception:
+                logging.getLogger(__name__).exception("Audit sync failed for server %s", guild.id)
 
     async def process_roblox_log(self, channel, log, group_id, max_safe_rank):
-        try:
-            action_type = log.get("actionType", "")
-            actor_data = log.get("actor", {})
-            actor_user = actor_data.get("user", {})
-            actor_username = actor_user.get("username", "Unknown")
-            actor_display = actor_user.get("displayName", "Unknown")
-            actor_id = actor_user.get("userId", 0)
-            actor_name_str = f"{actor_display} (@{actor_username})"
-            
-            desc = log.get("description", {})
-            created_at = parse_isodate(log.get("created"))
-            
-            is_dangerous = False
-            danger_reason = ""
-            action_lower = action_type.lower()
-            
-            if action_lower in ["changerank", "assign role", "unassign role"]:
-                role_set_id = desc.get("NewRoleSetId") or desc.get("RoleSetId") or desc.get("RoleNameId")
-                if role_set_id is not None:
-                    try:
-                        role_set_id = int(role_set_id)
-                    except ValueError:
-                        pass
-                    
-                rank = self.group_roles.get(group_id, {}).get(role_set_id, 0)
-                
-                target_username = desc.get("TargetName", "Unknown")
-                target_display = desc.get("TargetDisplayName", "Unknown")
-                target_name_str = f"{target_display} (@{target_username})"
-                
-                role_name = desc.get("NewRoleSetName") or desc.get("RoleSetName") or desc.get("RoleName") or "Unknown Role"
-                
-                if rank >= max_safe_rank:
-                    is_dangerous = True
-                    danger_reason = f"{action_type}: **{target_name_str}** -> **{role_name}** (Rank {rank}, threshold: {max_safe_rank})."
-                else:
-                    is_dangerous = True
-                    danger_reason = f"{action_type}: **{target_name_str}** -> **{role_name}** (Rank {rank})."
-                    
-            elif action_lower in ["spendgroupfunds"]:
-                is_dangerous = True
-                amount = desc.get("Amount", "Unknown")
-                danger_reason = f"Spent **{amount}** Group Funds."
-                
-            elif action_lower in ["deletegroupasset", "update group asset"]:
-                is_dangerous = True
-                asset_name = desc.get("AssetName", "Unknown Asset")
-                asset_type = desc.get("AssetType", "Asset")
-                danger_reason = f"{action_type} ({asset_type}): **{asset_name}**."
+        action_type = log.get("actionType", "")
+        actor_data = log.get("actor", {})
+        actor_user = actor_data.get("user", {})
+        actor_username = actor_user.get("username", "Unknown")
+        actor_display = actor_user.get("displayName", "Unknown")
+        actor_id = actor_user.get("userId", 0)
+        actor_name_str = f"{actor_display} (@{actor_username})"
 
-            if is_dangerous:
-                embed = discord.Embed(
-                    title="⚠️ Dangerous Roblox Action Detected",
-                    color=discord.Color.orange(),
-                    timestamp=created_at or datetime.utcnow()
-                )
-                embed.set_author(name=f"{actor_name_str} ({actor_id})", url=f"https://www.roblox.com/users/{actor_id}/profile")
-                embed.add_field(name="Action Type", value=f"`{action_type}`", inline=True)
-                embed.add_field(name="Details", value=danger_reason, inline=False)
-                
-                await channel.send(embed=embed)
-        except Exception:
-            raise
+        desc = log.get("description", {})
+        created_at = parse_isodate(log.get("created"))
+
+        is_dangerous = False
+        danger_reason = ""
+        action_lower = action_type.lower()
+
+        if action_lower in ["changerank", "assign role", "unassign role"]:
+            role_set_id = desc.get("NewRoleSetId") or desc.get("RoleSetId") or desc.get("RoleNameId")
+            if role_set_id is not None:
+                try:
+                    role_set_id = int(role_set_id)
+                except ValueError:
+                    pass
+
+            rank = self.group_roles.get(group_id, {}).get(role_set_id, 0)
+
+            target_username = desc.get("TargetName", "Unknown")
+            target_display = desc.get("TargetDisplayName", "Unknown")
+            target_name_str = f"{target_display} (@{target_username})"
+
+            role_name = desc.get("NewRoleSetName") or desc.get("RoleSetName") or desc.get("RoleName") or "Unknown Role"
+
+            if rank >= max_safe_rank:
+                is_dangerous = True
+                danger_reason = f"{action_type}: **{target_name_str}** -> **{role_name}** (Rank {rank}, threshold: {max_safe_rank})."
+            elif rank == 0:
+                is_dangerous = True
+                danger_reason = f"{action_type}: **{target_name_str}** -> **{role_name}** (rank unknown)."
+
+        elif action_lower in ["spendgroupfunds"]:
+            is_dangerous = True
+            amount = desc.get("Amount", "Unknown")
+            danger_reason = f"Spent **{amount}** Group Funds."
+
+        elif action_lower in ["deletegroupasset", "update group asset"]:
+            is_dangerous = True
+            asset_name = desc.get("AssetName", "Unknown Asset")
+            asset_type = desc.get("AssetType", "Asset")
+            danger_reason = f"{action_type} ({asset_type}): **{asset_name}**."
+
+        if is_dangerous:
+            embed = discord.Embed(
+                title="⚠️ Dangerous Roblox Action Detected",
+                color=discord.Color.orange(),
+                timestamp=created_at or datetime.utcnow()
+            )
+            embed.set_author(name=f"{actor_name_str} ({actor_id})", url=f"https://www.roblox.com/users/{actor_id}/profile")
+            embed.add_field(name="Action Type", value=f"`{action_type}`", inline=True)
+            embed.add_field(name="Details", value=danger_reason, inline=False)
+
+            await channel.send(embed=embed)
+
 
     @commands.group(name="rblxaudit", aliases=["robloxaudit"])
     @commands.admin_or_permissions(manage_guild=True)
@@ -266,18 +285,22 @@ class AuditLogger(commands.Cog):
         await self.config.guild(ctx.guild).log_channel_id.set(channel.id)
         
         await self.config.guild(ctx.guild).last_log_time.set(None)
+        await self.config.guild(ctx.guild).last_log_keys.clear()
         self.group_roles.pop(group_id, None)
         
         await ctx.send(f"✅ Group ID set to `{group_id}` and logging to {channel.mention}.")
 
     @rblxaudit.command(name="setkey")
-    async def rblxaudit_setkey(self, ctx, api_key: str):
-        await self.config.guild(ctx.guild).api_key.set(api_key)
-        try:
-            await ctx.message.delete()
-        except discord.Forbidden:
-            pass
-        await ctx.send("✅ API key set successfully!")
+    @commands.is_owner()
+    async def rblxaudit_setkey(self, ctx):
+        """Import a guild-specific key saved privately via Red."""
+        service = f"roblox_{ctx.guild.id}"
+        tokens = await self.bot.get_shared_api_tokens(service)
+        if not tokens.get("api_key"):
+            return await ctx.send(f"In DM use [p]set api {service} api_key YOUR_KEY then rerun this command.")
+        await self.config.guild(ctx.guild).api_key.set(tokens["api_key"])
+        await self.bot.remove_shared_api_tokens(service, "api_key")
+        await ctx.send("API key imported.")
 
     @rblxaudit.command(name="saferank")
     async def rblxaudit_saferank(self, ctx, rank: int):
@@ -302,7 +325,7 @@ class AuditLogger(commands.Cog):
         headers = {"x-api-key": api_key}
         
         try:
-            async with self.session.get(url, headers=headers) as resp:
+            async with self.session.get(url, headers=headers, allow_redirects=False) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     logs = data.get("data", [])
@@ -327,5 +350,5 @@ class AuditLogger(commands.Cog):
                     await ctx.send("❌ Connection failed: **Forbidden**. Ensure your API key has audit log permissions for this group.")
                 else:
                     await ctx.send(f"❌ Connection failed with HTTP Code `{resp.status}`.")
-        except Exception as e:
-            await ctx.send(f"⚠️ **Error during test:** `{str(e)}`")
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            await ctx.send("Roblox audit request failed. Check the service and group configuration.")
