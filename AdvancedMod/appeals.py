@@ -124,13 +124,32 @@ class AppealsMixin:
         async with self.config.appeal_dm_index() as index:
             index[str(message.id)] = dict(guild_id=guild.id, punishment_id=punishment_id)
 
+    async def retire_warnings(self, guild, user_id, warning_ids):
+        async with self.config.guild(guild).punishment_records() as records:
+            for record in records.values():
+                if (record["kind"] == "warning" and record["user_id"] == user_id
+                        and record.get("warning_id") in warning_ids and record["status"] == "active"):
+                    record["status"] = "removed"
+
+    async def check_active(self, guild_id, record):
+        if record["kind"] == "timeout" and record["until"] <= time.time():
+            raise ValueError("This timeout has expired.")
+        if record["kind"] == "warning":
+            warnings = await self.config.member_from_ids(guild_id, record["user_id"]).warnings()
+            if not any(item.get("id") == record["warning_id"] for item in warnings):
+                raise ValueError("This warning has already been removed.")
+
     async def get_appealable_record(self, guild_id, punishment_id, user_id):
+        guild = self.bot.get_guild(guild_id)
+        if not guild or await self.bot.cog_disabled_in_guild(self, guild):
+            raise ValueError("Appeals are unavailable in this server.")
         settings = await self.config.guild_from_id(guild_id).all()
         record = settings["punishment_records"].get(punishment_id)
         if not record or record["user_id"] != user_id or not record["appealable"]:
             raise ValueError("This punishment cannot be appealed.")
         if record["status"] != "active":
             raise ValueError("This punishment is no longer active.")
+        await self.check_active(guild_id, record)
         if time.time() < record["created_at"] + settings["appeal_delay_seconds"]:
             raise ValueError("Your appeal window has not opened yet.")
         if punishment_id in settings["appeal_requests"]:
@@ -197,6 +216,8 @@ class AppealsMixin:
         return user, f"Your {record['kind']} appeal in **{guild.name}** was accepted. The punishment has been removed."
 
     async def review_appeal(self, guild, message_id, reviewer, accepted):
+        if await self.bot.cog_disabled_in_guild(self, guild):
+            raise ValueError("Appeals are disabled here.")
         required_level = 4
         if not await self._has_level_member(guild, reviewer, required_level):
             raise ValueError("Manager clearance is required to accept or deny appeals.")
@@ -207,7 +228,10 @@ class AppealsMixin:
                 raise ValueError("This appeal has already been handled or is unavailable.")
             records = await self.config.guild(guild).punishment_records()
             record = records[punishment_id]
+            if reviewer.id == record["user_id"]:
+                raise ValueError("You cannot decide your own appeal.")
             if accepted:
+                await self.check_active(guild.id, record)
                 if record["status"] != "active":
                     raise ValueError("This punishment has been replaced or removed. It cannot be reverted by this appeal.")
                 user, notification = await self.reverse_punishment(guild, punishment_id, record, reviewer)

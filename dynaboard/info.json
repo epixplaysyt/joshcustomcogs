@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "InfoBoard",
+    "short": "Build and publish interactive information boards.",
+    "description": "Build and publish interactive information boards.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Stores board content and references to published messages and channels."
+}

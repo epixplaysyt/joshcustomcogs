@@ -1,5 +1,8 @@
 import discord
+import asyncio
 import json
+import time
+from contextlib import suppress
 import secrets
 from typing import Dict
 from redbot.core import commands, app_commands, Config
@@ -43,7 +46,7 @@ class DMUtils(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        # Maps user_id -> {"staff_id": int, "conversation_id": str}
+        self._opening = asyncio.Lock()
         self.active_conversations: Dict[int, dict] = {}
         
         self.config = Config.get_conf(self, identifier=9876543210, force_registration=True)
@@ -52,6 +55,25 @@ class DMUtils(commands.Cog):
             "messages": {}
         }
         self.config.register_guild(**default_guild)
+
+    def session_for(self, user_id):
+        session = self.active_conversations.get(user_id)
+        if session and session.get("expires", float("inf")) <= time.time():
+            self.active_conversations.pop(user_id, None)
+            return None
+        return session
+
+    async def red_delete_data_for_the_user(self, *, user_id, **kwargs):
+        for uid, session in list(self.active_conversations.items()):
+            if user_id in (uid, session["staff_id"]):
+                self.active_conversations.pop(uid, None)
+        for guild_id in await self.config.all_guilds():
+            group = self.config.guild_from_id(guild_id)
+            for collection in (group.messages, group.prizes):
+                async with collection() as records:
+                    for key, row in list(records.items()):
+                        if user_id in (row["user_id"], row.get("staff_id"), row.get("authorizer_id")):
+                            del records[key]
 
     def _apply_template(self, embed: discord.Embed) -> discord.Embed:
         """Helper method to inject the strict brand layout configurations."""
@@ -109,7 +131,11 @@ class DMUtils(commands.Cog):
     @commands.admin_or_permissions(manage_messages=True)
     async def staff_message(self, ctx: commands.Context, user: discord.Member, *, message: str):
         """Send an initial message to a user as staff and open an interactive conversation channel."""
-        if user.id in self.active_conversations:
+        async with self._opening:
+            await self._start_conversation(ctx, user, message)
+
+    async def _start_conversation(self, ctx, user, message):
+        if self.session_for(user.id):
             return await ctx.send(f"⚠️ **{user.display_name}** already has an active conversation open. Use `[p]staffreply` to message them.")
 
         conv_id = f"M{secrets.token_hex(4).upper()}"
@@ -123,9 +149,12 @@ class DMUtils(commands.Cog):
         self._apply_template(embed)
 
         try:
-            await user.send(embed=embed)
-            
+            sent = await user.send(embed=embed)
             self.active_conversations[user.id] = {
+                "guild_id": ctx.guild.id,
+                "channel_id": ctx.channel.id,
+                "expires": time.time() + 86400,
+                "message_ids": {sent.id},
                 "staff_id": ctx.author.id,
                 "conversation_id": conv_id
             }
@@ -148,8 +177,8 @@ class DMUtils(commands.Cog):
     @commands.admin_or_permissions(manage_messages=True)
     async def staff_reply(self, ctx: commands.Context, user: discord.Member, *, message: str):
         """Send a follow-up reply to an ongoing active conversation stream."""
-        session_data = self.active_conversations.get(user.id)
-        if not session_data:
+        session_data = self.session_for(user.id)
+        if not session_data or session_data["guild_id"] != ctx.guild.id:
             return await ctx.send(f"❌ There are no active message sessions currently open for **{user.display_name}**. Use `[p]staffmessage` first.")
 
         conv_id = session_data["conversation_id"]
@@ -162,8 +191,10 @@ class DMUtils(commands.Cog):
         self._apply_template(embed)
 
         try:
-            await user.send(embed=embed)
-            await ctx.message.add_reaction("✅")
+            sent = await user.send(embed=embed)
+            session_data["message_ids"].add(sent.id)
+            with suppress(discord.HTTPException):
+                await ctx.message.add_reaction("✅")
         except discord.Forbidden:
             self.active_conversations.pop(user.id, None)
             await ctx.send(f"❌ Failed to deliver message. **{user.display_name}** has closed their DMs. Session `#{conv_id}` has been forcefully terminated.")
@@ -173,12 +204,13 @@ class DMUtils(commands.Cog):
     @commands.admin_or_permissions(manage_messages=True)
     async def stop_dm(self, ctx: commands.Context, user: discord.Member):
         """Staff command to close an active conversation session channel."""
-        session_data = self.active_conversations.pop(user.id, None)
-        if not session_data:
+        session_data = self.session_for(user.id)
+        if not session_data or session_data["guild_id"] != ctx.guild.id:
             return await ctx.send(f"❌ There are no active chat sessions matching **{user.display_name}**.")
 
         conv_id = session_data["conversation_id"]
         
+        self.active_conversations.pop(user.id, None)
         try:
             embed = discord.Embed(
                 title="🔒 Conversation Closed",
@@ -254,13 +286,19 @@ class DMUtils(commands.Cog):
             embed.set_author(name="Database Verification Success")
             embed.add_field(name="Staff Dispatcher", value=f"<@{data['staff_id']}> ({data['staff_name']})", inline=True)
             embed.add_field(name="Target Recipient", value=f"<@{data['user_id']}> ({data['user_name']})", inline=True)
-            embed.add_field(name="Opening Content Stack", value=f"```{data['initial_content']}```", inline=False)
+            embed.add_field(name="Opening Content Stack", value=data["initial_content"][:1024], inline=False)
 
         else:
             return await ctx.send("❌ Invalid format identifier. Verification IDs must begin with **P** (Prizes) or **M** (Messages).", ephemeral=True)
 
         self._apply_template(embed)
-        await ctx.send(embed=embed, ephemeral=True)
+        if ctx.interaction:
+            await ctx.send(embed=embed, ephemeral=True)
+        else:
+            try:
+                await ctx.author.send(embed=embed)
+            except discord.HTTPException:
+                await ctx.send("Enable DMs or use the slash command to view results privately.")
 
     @commands.hybrid_command(name="customembed")
     @commands.guild_only()
@@ -279,19 +317,42 @@ class DMUtils(commands.Cog):
         if message.guild is not None or message.author.bot:
             return
 
-        session_data = self.active_conversations.get(message.author.id)
-        if not session_data:
-            return
+        if self.bot.get_cog("Modmail") is None:
+            await self.route_dm(message)
 
-        # Explicit plaintext exit check if they type stop instead of running the command structure
+    async def route_dm(self, message, ticket_active=False):
+        """Ticketmail delegates here so only one listener routes a DM."""
+        had_session = message.author.id in self.active_conversations
+        session_data = self.session_for(message.author.id)
+        if had_session and not session_data:
+            await message.channel.send("The staff session expired. Your message was not forwarded.")
+            return True
         if message.content.strip().lower() == "stop":
-            ctx = await self.bot.get_context(message)
-            await self.user_stop.callback(self, ctx)
-            return
-
-        staff_member = self.bot.get_user(session_data["staff_id"])
-        if not staff_member:
-            return
+            if session_data:
+                await self.user_stop.callback(self, await self.bot.get_context(message))
+            return True
+        if not session_data:
+            return False
+        reference = getattr(message.reference, "message_id", None)
+        if reference and reference not in session_data["message_ids"]:
+            return False
+        if ticket_active and not reference:
+            if message.content.strip().lower() in ("close", "!close", "end", "!end"):
+                return False
+            await message.channel.send("Reply directly to a ticket or staff message to choose who receives this.")
+            return True
+        if (await self.bot.get_context(message)).valid:
+            return True
+        guild = self.bot.get_guild(session_data["guild_id"])
+        channel = guild and guild.get_channel_or_thread(session_data["channel_id"])
+        staff_member = guild and guild.get_member(session_data["staff_id"])
+        if (not channel or not staff_member or await self.bot.cog_disabled_in_guild(self, guild)
+                or not channel.permissions_for(staff_member).view_channel
+                or not (channel.permissions_for(staff_member).manage_messages
+                        or await self.bot.is_admin(staff_member) or await self.bot.is_owner(staff_member))):
+            self.active_conversations.pop(message.author.id, None)
+            await message.channel.send("This staff session is no longer available. Your message was not forwarded.")
+            return True
 
         conv_id = session_data["conversation_id"]
 
@@ -305,10 +366,12 @@ class DMUtils(commands.Cog):
 
         if message.attachments:
             attachment_urls = "\n".join([att.url for att in message.attachments])
-            embed.add_field(name="Attachments", value=attachment_urls, inline=False)
+            embed.add_field(name="Attachments", value=attachment_urls[:1024], inline=False)
 
         try:
             await staff_member.send(embed=embed)
-            await message.add_reaction("✅")
+            with suppress(discord.HTTPException):
+                await message.add_reaction("✅")
         except discord.Forbidden:
             await message.channel.send("⚠️ I couldn't deliver your message because the staff member's DMs are currently closed.")
+        return True

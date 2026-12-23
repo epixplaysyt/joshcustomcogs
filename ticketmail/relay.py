@@ -103,8 +103,11 @@ class RelayMixin:
             return None
 
     async def _relay_user_message(self, channel, message, role_name, now):
-        async with self._relay_lock:
+        if channel.id in self._closing:
+            self._changed.add(channel.id)
+        async with self.config.channel(channel).ticket_id.get_lock(), self._relay_lock:
             if message.author.id not in await self._ticket_users(channel):
+                await message.channel.send("This ticket closed during delivery. Send your message again to open a ticket.")
                 return
             ticket_id = await self.config.channel(channel).ticket_id() or "UNKNOWN"
             embed = discord.Embed(description=message.content or None, color=discord.Color.blue(), timestamp=now)
@@ -129,6 +132,9 @@ class RelayMixin:
                 pointer = await self._dm_link(channel_id, message_id).all()
                 if not pointer:
                     return
+                channel = self.bot.get_channel(pointer["channel_id"])
+                if not channel or await self.bot.cog_disabled_in_guild(self, channel.guild):
+                    return
                 storage = self._staff_link(pointer["channel_id"], pointer["message_id"])
                 record = await storage.all()
                 sender = record.get("sender_id")
@@ -151,6 +157,9 @@ class RelayMixin:
             storage = self._staff_link(channel_id, message_id)
             record = await storage.all()
             if not record:
+                return
+            guild = self.bot.get_guild(guild_id)
+            if not guild or await self.bot.cog_disabled_in_guild(self, guild):
                 return
             if record["sender_id"] is None:
                 for dm_channel_id, dm_message_id in record["dms"].values():
@@ -192,7 +201,7 @@ class RelayMixin:
             if not record:
                 return
             channel = self.bot.get_channel(channel_id)
-            if not channel:
+            if not channel or await self.bot.cog_disabled_in_guild(self, channel.guild):
                 return
             members = await self._ticket_users(channel)
             if payload.guild_id is None:
@@ -251,6 +260,9 @@ class RelayMixin:
             record = await storage.all()
             reactions = record.get("reactions")
             if not reactions:
+                return
+            guild = self.bot.get_guild(payload.guild_id)
+            if not guild or await self.bot.cog_disabled_in_guild(self, guild):
                 return
             for destination, by_emoji in list(reactions.items()):
                 keys = tuple(by_emoji) if emoji is None else (reaction_key(by_emoji, emoji),)

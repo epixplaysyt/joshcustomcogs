@@ -5,5 +5,6 @@
     "name": "RoleAutomation",
     "short": "Automate role handling and audits.",
     "tags": ["utility", "role", "automation"],
-    "requirements": []
+    "requirements": [],
+    "end_user_data_statement": "Stores role IDs and IDs of the managers who authorized the configuration until reconfigured."
 }

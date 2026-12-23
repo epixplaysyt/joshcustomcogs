@@ -15,6 +15,8 @@ class JsonEmbeds(commands.Cog):
         if json_data is None:
             if ctx.message.attachments:
                 attachment = ctx.message.attachments[0]
+                if attachment.size > 64 * 1024:
+                    return await ctx.send("JSON attachments are limited to 64 KiB.")
                 if attachment.filename.endswith(".json"):
                     try:
                         json_data = (await attachment.read()).decode("utf-8")
@@ -39,11 +41,27 @@ class JsonEmbeds(commands.Cog):
 
         try:
             payload = json.loads(json_data)
-        except json.JSONDecodeError as e:
+        except (ValueError, RecursionError) as e:
             return await ctx.send(f"❌ **Invalid JSON format:**\n```py\n{e}\n```")
 
         if not isinstance(payload, dict):
             return await ctx.send("The JSON payload must be an object.")
+        allowed = {"content", "embeds", "components", "allowed_mentions", "flags"}
+        if payload.keys() - allowed or payload.get("flags", 0) not in (0, 4, 4096, 32768, 36864):
+            return await ctx.send("Unsupported message fields or flags.")
+        if not isinstance(payload.get("components", []), list) or not isinstance(payload.get("embeds", []), list):
+            return await ctx.send("Components and embeds must be arrays.")
+        if len(payload.get("embeds", [])) > 10:
+            return await ctx.send("Discord accepts up to ten embeds.")
+        pending = list(payload.get("components", []))
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                if "custom_id" in item:
+                    return await ctx.send("Interactive bot controls are reserved. Use link buttons instead.")
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
         payload["allowed_mentions"] = discord.AllowedMentions.none().to_dict()
 
         route = discord.http.Route(

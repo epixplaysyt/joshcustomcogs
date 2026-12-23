@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "ScoreMailer",
+    "short": "Review applications and send private scores and decisions.",
+    "description": "Review applications and send private scores and decisions.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Stores application answers, scores, usernames, optional Discord IDs and votes until replaced or removed. Account deletion removes linked applications and votes. Legacy entries without IDs require staff review."
+}

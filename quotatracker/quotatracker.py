@@ -53,13 +53,13 @@ class HistoryPaginator(discord.ui.View):
 
     @discord.ui.button(emoji="◀️", style=discord.ButtonStyle.primary)
     async def btn_prev(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.current_page -= 1
+        self.current_page = max(self.current_page - 1, 0)
         self._update_buttons()
         await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
     @discord.ui.button(emoji="▶️", style=discord.ButtonStyle.primary)
     async def btn_next(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.current_page += 1
+        self.current_page = min(self.current_page + 1, len(self.pages) - 1)
         self._update_buttons()
         await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
@@ -87,12 +87,17 @@ class QuotaTracker(commands.Cog):
             "message_count": 0,
             "month_year": "",
             "quota_notified": False,
+            "monthly_quota": None,
             "history": []
         }
 
         self.config.register_global(**default_global)
         self.config.register_guild(**default_guild)
         self.config.register_member(**default_member)
+
+    async def red_delete_data_for_the_user(self, *, user_id, **kwargs):
+        for guild_id in await self.config.all_members():
+            await self.config.member_from_ids(guild_id, user_id).clear()
 
     def _get_current_month_str(self) -> str:
         return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m")
@@ -105,33 +110,32 @@ class QuotaTracker(commands.Cog):
         current_month = self._get_current_month_str()
         saved_month = await member_config.month_year()
 
-        if not saved_month:
-            await member_config.month_year.set(current_month)
+        dept_name = await member_config.department()
+        departments = await self.config.guild(member.guild).departments()
+        current_quota = departments.get(dept_name, {}).get("quota", 0)
+        if saved_month == current_month:
+            if await member_config.monthly_quota() != current_quota:
+                await member_config.monthly_quota.set(current_quota)
             return
 
-        if saved_month != current_month:
-            dept_name = await member_config.department()
-            msg_count = await member_config.message_count()
-
-            guild_depts = await self.config.guild(member.guild).departments()
-            dept_info = guild_depts.get(dept_name, {}) if dept_name else {}
-            quota = dept_info.get("quota", 0)
-            met = quota > 0 and msg_count >= quota
-
-            history_entry = {
-                "month": saved_month,
-                "department": dept_name or "Unassigned",
-                "count": msg_count,
-                "quota": quota,
-                "met": met
-            }
-
-            async with member_config.history() as history:
-                history.append(history_entry)
-
-            await member_config.month_year.set(current_month)
-            await member_config.message_count.set(0)
-            await member_config.quota_notified.set(False)
+        async with member_config.all() as data:
+            if saved_month:
+                quota = data.get("monthly_quota")
+                if quota is None:
+                    quota = current_quota
+                year, month = map(int, saved_month.split("-"))
+                count = data["message_count"]
+                while f"{year:04}-{month:02}" < current_month:
+                    period = f"{year:04}-{month:02}"
+                    if not data["history"] or data["history"][-1]["month"] != period:
+                        data["history"].append(dict(
+                            month=period, department=dept_name or "Unassigned", count=count,
+                            quota=quota, met=quota > 0 and count >= quota,
+                        ))
+                    year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+                    count = 0
+                data.update(message_count=0, quota_notified=False)
+            data.update(month_year=current_month, monthly_quota=current_quota)
 
     async def _notify_managers(self, guild: discord.Guild, role_id: int, staff_member: discord.Member, department_name: str, current_count: int, quota: int):
         manager_role = guild.get_role(role_id)
@@ -156,7 +160,7 @@ class QuotaTracker(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot or not message.guild:
+        if message.author.bot or not message.guild or await self.bot.cog_disabled_in_guild(self, message.guild):
             return
 
         main_guild_id = await self.config.main_guild_id()
@@ -172,28 +176,19 @@ class QuotaTracker(commands.Cog):
         if department_name not in guild_depts:
             return
 
-        await self._check_and_reset_monthly_data(message.author, member_config)
-
-        async with member_config.message_count.get_lock():
-            current_count = await member_config.message_count() + 1
-            await member_config.message_count.set(current_count)
-
         dept_info = guild_depts[department_name]
         quota = dept_info.get("quota", 0)
         manager_role_id = dept_info.get("manager_role_id")
-        already_notified = await member_config.quota_notified()
-
-        if quota > 0 and current_count >= quota and not already_notified:
-            await member_config.quota_notified.set(True)
-            if manager_role_id:
-                await self._notify_managers(
-                    guild=message.guild,
-                    role_id=manager_role_id,
-                    staff_member=message.author,
-                    department_name=department_name,
-                    current_count=current_count,
-                    quota=quota
-                )
+        async with member_config.message_count.get_lock():
+            await self._check_and_reset_monthly_data(message.author, member_config)
+            async with member_config.all() as data:
+                data["message_count"] += 1
+                current_count = data["message_count"]
+                notify = quota > 0 and current_count >= quota and not data["quota_notified"]
+                if notify:
+                    data["quota_notified"] = True
+        if notify and manager_role_id:
+            await self._notify_managers(message.guild, manager_role_id, message.author, department_name, current_count, quota)
 
     @commands.command(name="myquota")
     async def myquota(self, ctx: commands.Context):
@@ -211,7 +206,8 @@ class QuotaTracker(commands.Cog):
             return await self._send_embed(ctx, "Access Denied", "You are not registered in the main staff server.", discord.Color.red())
 
         member_config = self.config.member(member)
-        await self._check_and_reset_monthly_data(member, member_config)
+        async with member_config.message_count.get_lock():
+            await self._check_and_reset_monthly_data(member, member_config)
 
         dept_name = await member_config.department()
         guild_depts = await self.config.guild(main_guild).departments()
@@ -249,7 +245,8 @@ class QuotaTracker(commands.Cog):
             return await self._send_embed(ctx, "Error", "User was not found in the main server.", discord.Color.red())
 
         member_config = self.config.member(target_member)
-        await self._check_and_reset_monthly_data(target_member, member_config)
+        async with member_config.message_count.get_lock():
+            await self._check_and_reset_monthly_data(target_member, member_config)
 
         dept_name = await member_config.department()
         guild_depts = await self.config.guild(main_guild).departments()

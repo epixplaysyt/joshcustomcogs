@@ -87,18 +87,16 @@ class Guesses(commands.Cog):
         }
         self.config.register_guild(**default_guild)
 
-        self.is_active = False
-        self.user_guesses = {}
-        self.last_guess_time = {}
+        self.sessions = {}
         self.pending_requests = set()
-        
-        self.session_answer = ""
-        self.session_auto_mark = False
-        self.session_regular_cd = 120 
-        self.session_winner_cd = 30
+
+    async def red_delete_data_for_the_user(self, *, user_id, **kwargs):
+        for session in self.sessions.values():
+            session["guesses"].pop(user_id, None)
+            session["times"].pop(user_id, None)
 
     async def cog_load(self):
-        sessions = []
+        self.sessions.clear()
         for guild_id, settings in (await self.config.all_guilds()).items():
             group = self.config.guild_from_id(guild_id)
             session = await group.get_raw("session_state", default=None)
@@ -108,30 +106,23 @@ class Guesses(commands.Cog):
                 await group.session_state.set(session)
             await group.clear_raw("active_session")
             if session:
-                sessions.append(session)
-        if sessions:
-            session = sessions[0]
-            self.is_active = True
-            self.session_answer = session["answer"]
-            self.session_auto_mark = session["auto_mark"]
-            self.session_regular_cd = session["regular_cd"]
-            self.session_winner_cd = session["winner_cd"]
+                self.sessions[guild_id] = dict(session, guesses={}, times={})
 
     async def _open_guessing_channel(self, guild, channel, answer: str, auto_mark: bool, reg_cd: int, win_cd: int):
-        self.is_active = True
-        self.user_guesses.clear()
-        self.last_guess_time.clear()
-        
-        self.session_answer = answer
-        self.session_auto_mark = auto_mark
-        self.session_regular_cd = reg_cd
-        self.session_winner_cd = win_cd
+        async with self.config.guild(guild).session_state.get_lock():
+            if guild.id in self.sessions or await self.bot.cog_disabled_in_guild(self, guild):
+                return False
+            await self._start(guild, channel, answer, auto_mark, reg_cd, win_cd)
+            return True
 
+    async def _start(self, guild, channel, answer, auto_mark, reg_cd, win_cd):
         overwrite = channel.overwrites_for(guild.default_role)
         overwrite.send_messages = True
         await channel.set_permissions(guild.default_role, overwrite=overwrite)
-        await self.config.guild(guild).session_state.set({"answer": answer, "auto_mark": auto_mark, "regular_cd": reg_cd, "winner_cd": win_cd})
-        
+        session = dict(answer=answer, auto_mark=auto_mark, regular_cd=reg_cd, winner_cd=win_cd)
+        await self.config.guild(guild).session_state.set(session)
+        self.sessions[guild.id] = dict(session, guesses={}, times={})
+
         msg_text = await self.config.guild(guild).msg_open()
         
         embed = discord.Embed(
@@ -144,12 +135,12 @@ class Guesses(commands.Cog):
         await channel.send(embed=embed)
 
     async def _close_guessing_channel(self, guild, channel, answer: str, winner: discord.Member = None):
-        self.is_active = False
 
         overwrite = channel.overwrites_for(guild.default_role)
         overwrite.send_messages = False
         await channel.set_permissions(guild.default_role, overwrite=overwrite)
         await self.config.guild(guild).session_state.clear()
+        self.sessions.pop(guild.id, None)
 
         config_data = await self.config.guild(guild).all()
         msg_template = config_data["msg_close"]
@@ -193,6 +184,10 @@ class Guesses(commands.Cog):
         guild = interaction.guild
         config_data = await self.config.guild(guild).all()
         
+        if not 1 <= len(answer.strip()) <= 200:
+            return await interaction.followup.send("Enter an answer of 1–200 characters.", ephemeral=True)
+        if guild.id in self.sessions:
+            return await interaction.followup.send("Close the current session first.", ephemeral=True)
         channel_id = config_data["guess_channel_id"]
         if not channel_id:
             return await interaction.followup.send("The guess channel hasn't been configured yet.", ephemeral=True)
@@ -271,12 +266,11 @@ class Guesses(commands.Cog):
         if not channel:
             return await interaction.followup.send("Could not find the configured guess channel.", ephemeral=True)
 
-        if not self.is_active:
-            return await interaction.followup.send("The guessing channel is already closed.", ephemeral=True)
-
-        final_answer = answer if answer else self.session_answer
-
-        await self._close_guessing_channel(guild, channel, final_answer)
+        async with self.config.guild(guild).session_state.get_lock():
+            session = self.sessions.get(guild.id)
+            if not session:
+                return await interaction.followup.send("The guessing channel is already closed.", ephemeral=True)
+            await self._close_guessing_channel(guild, channel, answer or session["answer"])
         await interaction.followup.send("Guessing channel locked successfully.", ephemeral=True)
 
     @commands.group(name="guessset")
@@ -346,9 +340,11 @@ class Guesses(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot or message.guild is None or not self.is_active:
+        if message.author.bot or message.guild is None or message.guild.id not in self.sessions:
             return
 
+        if await self.bot.cog_disabled_in_guild(self, message.guild):
+            return
         config_data = await self.config.guild(message.guild).all()
         
         if message.channel.id != config_data["guess_channel_id"]:
@@ -358,14 +354,22 @@ class Guesses(commands.Cog):
         if ctx.valid:
             return
 
+        async with self.config.guild(message.guild).session_state.get_lock():
+            session = self.sessions.get(message.guild.id)
+            if session:
+                await self._guess(message, config_data, session)
+
+    async def _guess(self, message, config_data, session):
         author = message.author
         now = datetime.datetime.now(datetime.timezone.utc)
         guess_text = message.content.lower().strip()
 
-        if author.id not in self.user_guesses:
-            self.user_guesses[author.id] = set()
+        if not guess_text or len(guess_text) > 201:
+            return
+        if author.id not in session["guesses"]:
+            session["guesses"][author.id] = set()
 
-        if guess_text in self.user_guesses[author.id]:
+        if guess_text in session["guesses"][author.id]:
             await message.delete()
             msg_text = config_data["msg_duplicate"].replace("{user}", author.mention)
             await message.channel.send(msg_text, delete_after=10)
@@ -380,11 +384,11 @@ class Guesses(commands.Cog):
 
         is_prev_winner = config_data["role_winner"] in user_role_ids
 
-        cd_minutes = self.session_winner_cd if (is_booster or is_prev_winner) else self.session_regular_cd
+        cd_minutes = session["winner_cd"] if (is_booster or is_prev_winner) else session["regular_cd"]
         
         if cd_minutes > 0:
             cooldown_time = datetime.timedelta(minutes=cd_minutes)
-            last_guess = self.last_guess_time.get(author.id)
+            last_guess = session["times"].get(author.id)
 
             if last_guess and (now - last_guess) < cooldown_time:
                 remaining = cooldown_time - (now - last_guess)
@@ -397,11 +401,11 @@ class Guesses(commands.Cog):
                 await message.channel.send(msg_text, delete_after=10)
                 return
 
-        self.user_guesses[author.id].add(guess_text)
-        self.last_guess_time[author.id] = now
+        session["guesses"][author.id].add(guess_text)
+        session["times"][author.id] = now
         
-        if self.session_auto_mark:
-            target_answer = self.session_answer.lower().strip()
+        if session["auto_mark"]:
+            target_answer = session["answer"].lower().strip()
             
             guess_digits = [c for c in guess_text if c.isdigit()]
             target_digits = [c for c in target_answer if c.isdigit()]
@@ -412,11 +416,12 @@ class Guesses(commands.Cog):
                 guess_masked = "".join('#' if c.isdigit() else c for c in guess_text)
                 target_masked = "".join('#' if c.isdigit() else c for c in target_answer)
                 
-                distance = get_edit_distance(guess_masked, target_masked)
-                is_correct = (distance <= 1)
+                is_correct = guess_text == target_answer
+                if 4 <= len(target_answer) <= 200 and abs(len(guess_text) - len(target_answer)) <= 1:
+                    is_correct = get_edit_distance(guess_masked, target_masked) <= 1
             
             if is_correct:
+                await self._close_guessing_channel(message.guild, message.channel, session["answer"], winner=author)
                 await message.add_reaction("✅")
-                await self._close_guessing_channel(message.guild, message.channel, self.session_answer, winner=author)
             else:
                 await message.add_reaction("❌")

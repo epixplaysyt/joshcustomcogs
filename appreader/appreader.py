@@ -4,7 +4,6 @@ import io
 import asyncio
 import discord
 from redbot.core import Config, commands
-from redbot.core.utils.predicates import MessagePredicate
 from redbot.core.utils.chat_formatting import pagify
 
 def round_score(val):
@@ -16,13 +15,34 @@ def round_score(val):
         try:
             num = round(float(parts[0].strip()))
             return f"{num} / {parts[1].strip()}"
-        except ValueError:
+        except (ValueError, OverflowError):
             return val_str
     else:
         try:
             return str(round(float(val_str)))
-        except ValueError:
+        except (ValueError, OverflowError):
             return val_str
+
+
+class DeliveryConfirmation(discord.ui.View):
+    def __init__(self, user_id):
+        super().__init__(timeout=60)
+        self.user_id = user_id
+        self.confirmed = False
+
+    async def interaction_check(self, interaction):
+        return interaction.user.id == self.user_id and not self.is_finished()
+
+    @discord.ui.button(label="Send DMs", style=discord.ButtonStyle.primary)
+    async def confirm(self, interaction, button):
+        self.confirmed = True
+        self.stop()
+        await interaction.response.edit_message(content="Confirmed.", view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled.", view=None)
 
 
 class SearchModal(discord.ui.Modal, title='Search Candidate'):
@@ -37,6 +57,8 @@ class SearchModal(discord.ui.Modal, title='Search Candidate'):
         self.view = view
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not await self.view.interaction_check(interaction):
+            return
         query = self.search_input.value.lower()
         for idx, app in enumerate(self.view.applications):
             if query in (app.get("discord_username") or "").lower():
@@ -59,6 +81,16 @@ class AppReaderView(discord.ui.View):
         self.current_app_page = 0
         self.message = None
         self.update_buttons_and_components()
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.ctx.author.id:
+            return False
+        try:
+            await self.cog._verify_dept_role(self.ctx, self.department)
+        except commands.UserFeedbackCheckFailure as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return False
+        return True
 
     async def on_timeout(self):
         if self.message:
@@ -233,7 +265,11 @@ class AppReaderView(discord.ui.View):
         if not username or not score:
             return await interaction.response.send_message("This application is missing a valid Discord Username or Total Score.", ephemeral=True)
             
-        member = self.ctx.guild.get_member_named(username)
+        departments = await self.cog.config.guild(self.ctx.guild).departments()
+        current = departments.get(self.department, {}).get("apps", [])
+        if not app.get("discord_id") or app not in current:
+            return await interaction.response.send_message("Verify the Discord ID and reopen the viewer.", ephemeral=True)
+        member = self.ctx.guild.get_member(app["discord_id"])
         if not member:
             return await interaction.response.send_message(f"Could not find a user named `{username}` in the `{self.ctx.guild.name}` server.", ephemeral=True)
             
@@ -284,9 +320,12 @@ class ScoreMailer(commands.Cog):
         )
 
     async def _verify_dept_role(self, ctx, department: str):
-        if await ctx.bot.is_owner(ctx.author):
+        member = ctx.guild.get_member(ctx.author.id)
+        if not member or await self.bot.cog_disabled_in_guild(self, ctx.guild):
+            raise commands.UserFeedbackCheckFailure("Reader access is unavailable.")
+        if await ctx.bot.is_owner(member):
             return True
-        if ctx.guild and ctx.author.guild_permissions.administrator:
+        if member.guild_permissions.administrator:
             return True
             
         depts = await self.config.guild(ctx.guild).departments()
@@ -296,7 +335,7 @@ class ScoreMailer(commands.Cog):
             raise commands.UserFeedbackCheckFailure(f"Department `{department}` has not been set up yet. An admin must run `setapprole` first.")
             
         role_id = dept_data.get("role_id")
-        if role_id and ctx.author.get_role(role_id):
+        if role_id and member.get_role(role_id):
             return True
             
         raise commands.UserFeedbackCheckFailure(f"You do not have the required role to access the `{department}` department.")
@@ -341,19 +380,44 @@ class ScoreMailer(commands.Cog):
         await self.config.guild(ctx.guild).custom_fail_message.set(message)
         await ctx.send(f"✅ The custom failed candidate DM message has been updated to:\n> {message}")
 
+    async def cog_load(self):
+        for gid in await self.config.all_guilds():
+            async with self.config.guild_from_id(gid).departments() as departments:
+                for dept in departments.values():
+                    dept.pop("csv_text", None)
+
+    async def red_delete_data_for_the_user(self, *, user_id, **kwargs):
+        for gid in await self.config.all_guilds():
+            async with self.config.guild_from_id(gid).departments() as departments:
+                for dept in departments.values():
+                    dept["apps"] = [app for app in dept.get("apps", []) if app.get("discord_id") != user_id]
+                    for app in dept["apps"]:
+                        app["votes"] = [uid for uid in app["votes"] if str(uid) != str(user_id)]
+                    dept["manual_success"] = [uid for uid in dept.get("manual_success", []) if str(uid) != str(user_id)]
+
     @commands.command()
     @commands.guild_only()
     async def uploadapps(self, ctx, department: str, max_candidates: int):
+        await self._import(ctx, department, max_candidates)
+
+    @commands.command()
+    @commands.guild_only()
+    async def replaceapps(self, ctx, department: str):
+        await self._import(ctx, department, None)
+
+    async def _import(self, ctx, department, max_candidates):
         await self._verify_dept_role(ctx, department)
         
-        if max_candidates <= 0:
+        if max_candidates is not None and max_candidates <= 0:
             return await ctx.send("The maximum number of candidates must be at least 1.")
             
         if not ctx.message.attachments:
             return await ctx.send("Please attach a `.csv` file to your message.")
 
         attachment = ctx.message.attachments[0]
-        if not attachment.filename.endswith('.csv'):
+        if attachment.size > 2 * 1024 * 1024:
+            return await ctx.send('CSV exceeds 2 MiB.')
+        if not attachment.filename.lower().endswith('.csv'):
             return await ctx.send("The attached file must be a CSV.")
 
         try:
@@ -362,28 +426,39 @@ class ScoreMailer(commands.Cog):
         except Exception as e:
             return await ctx.send(f"Failed to read the file. Error: `{e}`")
         
-        reader = csv.reader(io.StringIO(text))
-        
         try:
-            headers = next(reader)
-        except StopIteration:
-            return await ctx.send("The CSV file is empty.")
-            
-        discord_col = 0
-        score_col = -1
-        
-        for idx, header in enumerate(headers):
-            h_lower = header.lower()
-            if "discord username" in h_lower and not header.endswith("[Score]") and not header.endswith("[Feedback]"):
-                discord_col = idx
-            elif "total score" in h_lower:
-                score_col = idx
-
+            reader = csv.reader(io.StringIO(text), strict=True)
+            headers = [value.strip() for value in next(reader)]
+            rows = list(reader)
+        except (StopIteration, csv.Error):
+            return await ctx.send("Empty or invalid CSV.")
+        names = [i for i, h in enumerate(headers) if "discord username" in h.lower()
+                 and not h.endswith(("[Score]", "[Feedback]"))]
+        ids = [i for i, h in enumerate(headers) if h.lower() in ("discord id", "discord user id")]
+        if len(names) != 1 or len(ids) > 1:
+            return await ctx.send("Provide one Discord Username column and optionally one Discord ID column.")
+        score_col = next((i for i, h in enumerate(headers) if "total score" in h.lower()), None)
         applications = []
-        for row in reader:
-            discord_username = row[discord_col].strip() if len(row) > discord_col else ""
-            total_score = row[score_col].strip() if score_col != -1 and len(row) > score_col else None
-            
+        seen_names = set()
+        seen_ids = set()
+        for line, row in enumerate(rows, 2):
+            if not any(value.strip() for value in row):
+                continue
+            if len(row) != len(headers):
+                return await ctx.send(f"Column count mismatch in row {line}.")
+            discord_username = row[names[0]].strip()
+            uid = row[ids[0]].strip() if ids else ""
+            if uid and (not uid.isascii() or not uid.isdecimal() or not 15 <= len(uid) <= 20):
+                return await ctx.send(f"Invalid Discord ID on row {line}.")
+            member = ctx.guild.get_member(int(uid)) if uid else None
+            if member and member.name.casefold() != discord_username.casefold():
+                return await ctx.send(f"Discord ID and account name differ on row {line}.")
+            if not discord_username or discord_username.casefold() in seen_names or (uid and int(uid) in seen_ids):
+                return await ctx.send(f"Duplicate or missing identity on row {line}.")
+            seen_names.add(discord_username.casefold())
+            if uid:
+                seen_ids.add(int(uid))
+            total_score = row[score_col].strip() if score_col is not None else None
             col_map = {}
             for idx, header in enumerate(headers):
                 if header.lower() in ["username", "email", "email address"]:
@@ -418,6 +493,7 @@ class ScoreMailer(commands.Cog):
             if any(item["answer"] for item in app_data):
                 applications.append({
                     "application_id": uuid.uuid4().hex,
+                    "discord_id": int(uid) if uid else None,
                     "discord_username": discord_username,
                     "total_score": total_score,
                     "q_and_a": app_data,
@@ -431,123 +507,57 @@ class ScoreMailer(commands.Cog):
         async with self.config.guild(ctx.guild).departments() as depts:
             if dept_key not in depts:
                 return await ctx.send(f"Department `{department}` is not set up.")
-            depts[dept_key]["apps"] = applications
-            depts[dept_key]["csv_text"] = text
-            depts[dept_key]["max_candidates"] = max_candidates
-            depts[dept_key]["manual_success"] = []
-        
-        await ctx.send(f"Successfully loaded {len(applications)} applications for **{department}**. Readers can vote for up to {max_candidates} candidates to proceed.")
+            dept = depts[dept_key]
+            if max_candidates is None:
+                old = dept.get("apps", [])
+                if not old:
+                    return await ctx.send("Upload applications first.")
+                previous = {}
+                for item in old:
+                    key = (item.get("discord_username") or "").casefold()
+                    if key in previous:
+                        return await ctx.send("Resolve duplicate usernames in the existing batch first.")
+                    previous[key] = item
+                by_id = {a["discord_id"]: a for a in old if a.get("discord_id")}
+                used = set()
+                for app in applications:
+                    prior = by_id.get(app["discord_id"]) or previous.get(app["discord_username"].casefold())
+                    if not prior:
+                        continue
+                    if prior.get("discord_id") and prior["discord_id"] != app["discord_id"]:
+                        return await ctx.send("A known candidate's Discord ID changed or is missing. Check the file.")
+                    if id(prior) in used:
+                        return await ctx.send("Ambiguous replacement. Check candidate identities.")
+                    used.add(id(prior))
+                    app["application_id"] = prior.get("application_id") or uuid.uuid4().hex
+                    app["votes"] = prior["votes"]
+            else:
+                dept.update(max_candidates=max_candidates, manual_success=[])
+            dept["apps"] = applications
+            dept.pop("csv_text", None)
+        unlinked = sum(not app["discord_id"] for app in applications)
+        await ctx.send(f"Loaded {len(applications)} applications. {unlinked} missing Discord IDs will skip delivery.")
 
-    @commands.command()
-    @commands.guild_only()
-    async def replaceapps(self, ctx, department: str):
+    async def _preview(self, ctx, lines, department, snapshot):
+        view = DeliveryConfirmation(ctx.author.id)
+        try:
+            for page in pagify("\n".join(lines)):
+                await ctx.author.send(page, allowed_mentions=discord.AllowedMentions.none())
+            msg = await ctx.author.send("Send the messages listed above?", view=view)
+        except discord.HTTPException:
+            await ctx.send("Enable DMs to receive the private preview.")
+            return False
+        await ctx.send("Review the private preview in your DMs.")
+        if await view.wait():
+            await msg.edit(content="Confirmation expired.", view=None)
+            return False
+        if not view.confirmed:
+            return False
         await self._verify_dept_role(ctx, department)
-        dept_key = department.lower()
-        
-        depts = await self.config.guild(ctx.guild).departments()
-        if dept_key not in depts or not depts[dept_key].get("apps"):
-            return await ctx.send(f"No applications currently exist for `{department}` to replace. Please use `uploadapps` first.")
-            
-        old_apps = depts[dept_key]["apps"]
-            
-        if not ctx.message.attachments:
-            return await ctx.send("Please attach your updated `.csv` file to your message.")
-
-        attachment = ctx.message.attachments[0]
-        if not attachment.filename.endswith('.csv'):
-            return await ctx.send("The attached file must be a CSV.")
-
-        try:
-            file_bytes = await attachment.read()
-            text = file_bytes.decode('utf-8-sig') 
-        except Exception as e:
-            return await ctx.send(f"Failed to read the file. Error: `{e}`")
-        
-        reader = csv.reader(io.StringIO(text))
-        
-        try:
-            headers = next(reader)
-        except StopIteration:
-            return await ctx.send("The CSV file is empty.")
-            
-        discord_col = 0
-        score_col = -1
-        
-        for idx, header in enumerate(headers):
-            h_lower = header.lower()
-            if "discord username" in h_lower and not header.endswith("[Score]") and not header.endswith("[Feedback]"):
-                discord_col = idx
-            elif "total score" in h_lower:
-                score_col = idx
-
-        applications = []
-        preserved_votes = 0
-        valid_app_index = 0
-        
-        for row in reader:
-            discord_username = row[discord_col].strip() if len(row) > discord_col else ""
-            total_score = row[score_col].strip() if score_col != -1 and len(row) > score_col else None
-            
-            col_map = {}
-            for idx, header in enumerate(headers):
-                if header.lower() in ["username", "email", "email address"]:
-                    continue 
-                    
-                val = row[idx].strip() if idx < len(row) else ""
-                
-                is_score = header.endswith("[Score]")
-                is_feedback = header.endswith("[Feedback]")
-                
-                if is_score:
-                    base_q = header[:header.rfind("[Score]")].strip()
-                elif is_feedback:
-                    base_q = header[:header.rfind("[Feedback]")].strip()
-                else:
-                    base_q = header.strip()
-                    
-                if base_q not in col_map:
-                    col_map[base_q] = {"question": base_q, "answer": None, "score": None, "feedback": None}
-                    
-                if is_score:
-                    if val and val not in ["-- / 0", "-"]:
-                        col_map[base_q]["score"] = val
-                elif is_feedback:
-                    if val:
-                        col_map[base_q]["feedback"] = val
-                else:
-                    if val:
-                        col_map[base_q]["answer"] = val
-                        
-            app_data = list(col_map.values())
-            if any(item["answer"] for item in app_data):
-                transferred_votes = []
-                matching_apps = [a for a in old_apps if (a.get("discord_username") or "").casefold() == discord_username.casefold()]
-                previous = matching_apps[0] if len(matching_apps) == 1 and discord_username else {}
-                transferred_votes = list(previous.get("votes", []))
-                preserved_votes += len(transferred_votes)
-                    
-                applications.append({
-                    "discord_username": discord_username,
-                    "total_score": total_score,
-                    "q_and_a": app_data,
-                    "application_id": previous.get("application_id") or uuid.uuid4().hex,
-                    "votes": transferred_votes 
-                })
-                valid_app_index += 1
-                
-        if not applications:
-            return await ctx.send("No valid applications found in the CSV.")
-
-        async with self.config.guild(ctx.guild).departments() as dept_config:
-            dept_config[dept_key]["apps"] = applications
-            dept_config[dept_key]["csv_text"] = text
-        
-        msg = f"✅ Successfully replaced **{len(applications)}** applications for **{department}** while preserving **{preserved_votes}** votes matched by candidate username."
-        new_apps_count = max(0, len(applications) - len(old_apps))
-        if new_apps_count > 0:
-            msg += f"\n➕ Added **{new_apps_count}** new applications from the bottom rows."
-            
-        await ctx.send(msg)
+        if (await self.config.guild(ctx.guild).departments()).get(department) != snapshot:
+            await ctx.send("Application data changed. Review a new preview.")
+            return False
+        return True
 
     @commands.command()
     @commands.guild_only()
@@ -571,7 +581,7 @@ class ScoreMailer(commands.Cog):
                     if "/" in str(val):
                         return float(str(val).split("/")[0].strip())
                     return float(str(val).strip())
-                except ValueError:
+                except (ValueError, OverflowError):
                     return -9999.0
 
             apps_to_read.sort(key=get_sort_score, reverse=True)
@@ -607,7 +617,7 @@ class ScoreMailer(commands.Cog):
             username = app.get("discord_username") or "Unknown User"
             votes = len(app["votes"])
             
-            member = ctx.guild.get_member_named(username)
+            member = ctx.guild.get_member(app["discord_id"]) if app.get("discord_id") else None
             if member:
                 status = f"✅ `ID: {member.id}`"
             else:
@@ -617,7 +627,7 @@ class ScoreMailer(commands.Cog):
             
         text = "\n".join(lines)
         for page in pagify(text):
-            await ctx.send(page)
+            await ctx.author.send(page, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command()
     @commands.guild_only()
@@ -673,7 +683,11 @@ class ScoreMailer(commands.Cog):
         if not role:
             return await ctx.send("The configured reader role no longer exists in this server.")
 
-        readers = [m for m in role.members if not m.bot]
+        if not ctx.guild.chunked:
+            await ctx.guild.chunk()
+        if not ctx.guild.chunked:
+            return await ctx.send("Reader roster incomplete. Try again later.")
+        readers = {m.id for m in role.members if not m.bot}
         reader_count = len(readers)
         
         if reader_count == 0:
@@ -690,17 +704,17 @@ class ScoreMailer(commands.Cog):
             if not username or username.lower() in ["username", "user", "name"]:
                 continue
                 
-            member = ctx.guild.get_member_named(username)
+            member = ctx.guild.get_member(app["discord_id"]) if app.get("discord_id") else None
             if not member:
                 not_found.append(username)
                 continue
                 
             is_successful = False
             
-            if reader_count > 0 and len(app["votes"]) >= reader_count:
+            if reader_count > 0 and readers.issubset(app["votes"]):
                 is_successful = True
                 
-            if member.id in manual_success or str(member.id) in manual_success or username.lower() in manual_success:
+            if member.id in manual_success or str(member.id) in manual_success:
                 is_successful = True
                 
             if is_successful and member not in successful_dms:
@@ -717,32 +731,23 @@ class ScoreMailer(commands.Cog):
         if successful_dms:
             preview_lines.append("### 🟢 **Successful Candidates (Accepted):**")
             for m in successful_dms:
-                preview_lines.append(f"• **{m.display_name}** (`{m.name}`)")
+                preview_lines.append(f"• **{m.display_name}** ({m.name}, ID {m.id})")
                 
         if failed_dms:
             preview_lines.append("\n### 🔴 **Unsuccessful Candidates (Rejected):**")
             for m in failed_dms:
-                preview_lines.append(f"• **{m.display_name}** (`{m.name}`)")
+                preview_lines.append(f"• **{m.display_name}** ({m.name}, ID {m.id})")
                 
         if not_found:
             preview_lines.append("\n### ⚠️ **Users NOT found (Skipping):**")
             for un in not_found:
                 preview_lines.append(f"• `{un}`")
 
-        preview_text = "\n".join(preview_lines)
-        for page in pagify(preview_text):
-            await ctx.send(page)
-
-        await ctx.send(f"\n**Do you want to proceed with sending these result DMs?** (Type `yes` to send, `no` to cancel)\n*Success message count:* **{len(successful_dms)}** | *Fail message count:* **{len(failed_dms)}**")
-
-        pred = MessagePredicate.yes_or_no(ctx)
-        try:
-            await self.bot.wait_for("message", check=pred, timeout=60.0)
-        except asyncio.TimeoutError:
-            return await ctx.send("You took too long to respond. Action cancelled.")
-            
-        if not pred.result:
-            return await ctx.send("Action cancelled. No DMs were sent.")
+        if not await self._preview(ctx, preview_lines, dept_key, dept_data):
+            return
+        role = ctx.guild.get_role(role_id)
+        if not role or readers != {m.id for m in role.members if not m.bot}:
+            return await ctx.send("Reader roster changed. Review a new preview.")
 
         msg = await ctx.send("Sending Result DMs... Please wait. ⏳")
         successful_sent = 0
@@ -787,78 +792,34 @@ class ScoreMailer(commands.Cog):
         dept_key = department.lower()
         depts = await self.config.guild(ctx.guild).departments()
         
-        csv_text = depts.get(dept_key, {}).get("csv_text")
-        if not csv_text:
-            return await ctx.send(f"No applications have been uploaded for `{department}` yet.")
-
-        reader = csv.reader(io.StringIO(csv_text))
-        
-        try:
-            headers = next(reader)
-        except StopIteration:
-            return await ctx.send("The CSV file is empty.")
-            
-        discord_col = 0
-        score_col = -1
-        
-        for idx, header in enumerate(headers):
-            h_lower = header.lower()
-            if "discord username" in h_lower and not header.endswith("[Score]") and not header.endswith("[Feedback]"):
-                discord_col = idx
-            elif "total score" in h_lower:
-                score_col = idx
-                
-        if score_col == -1:
-            return await ctx.send(f"The applications for `{department}` do not contain a Total Score column.")
-                
+        dept_data = depts.get(dept_key, {})
         pending_dms = []
         not_found = []
-        
-        for row in reader:
-            if len(row) <= max(discord_col, score_col):
+        for app in dept_data.get("apps", []):
+            score = round_score(app.get("total_score"))
+            if not score:
                 continue
-                
-            username = row[discord_col].strip()
-            raw_score = row[score_col].strip()
-            
-            if not username or not raw_score or username.lower() in ["username", "user", "name"] or raw_score.lower() in ["score", "result"]:
-                continue
-                
-            score = round_score(raw_score)
-            member = ctx.guild.get_member_named(username)
-            if not member:
-                not_found.append((username, score))
-            else:
+            member = ctx.guild.get_member(app["discord_id"]) if app.get("discord_id") else None
+            if member:
                 pending_dms.append((member, score))
-                
+            else:
+                not_found.append((app.get("discord_username"), score))
+
         if not pending_dms:
             return await ctx.send("Could not find any matching users in this server with valid scores.")
             
         preview_lines = [f"### 📨 **Users to DM ({department.title()}):**"]
         for member, score in pending_dms:
-            preview_lines.append(f"• **{member.display_name}** (`{member.name}`) - Score: {score}")
+            preview_lines.append(f"• **{member.display_name}** ({member.name}, ID {member.id}) - Score: {score}")
             
         if not_found:
             preview_lines.append("\n### ⚠️ **Users NOT found (Will be skipped):**")
             for un, sc in not_found:
                 preview_lines.append(f"• `{un}` - Score: {sc}")
                 
-        preview_text = "\n".join(preview_lines)
-        
-        for page in pagify(preview_text):
-            await ctx.send(page)
-            
-        await ctx.send("\n**Do you want to proceed with sending these DMs?** (Type `yes` to send, `no` to cancel)")
-        
-        pred = MessagePredicate.yes_or_no(ctx)
-        try:
-            await self.bot.wait_for("message", check=pred, timeout=60.0)
-        except asyncio.TimeoutError:
-            return await ctx.send("You took too long to respond. Action cancelled.")
-            
-        if not pred.result:
-            return await ctx.send("Action cancelled. No DMs were sent.")
-            
+        if not await self._preview(ctx, preview_lines, dept_key, dept_data):
+            return
+
         msg = await ctx.send("Sending DMs... Please wait. ⏳")
         successful = 0
         failed = 0

@@ -41,7 +41,7 @@ class ClaimsMixin:
 
     async def is_department_staff(self, channel, user, data=None):
         staff_guild_id = await self.config.default_guild_id()
-        if staff_guild_id and channel.guild.id != staff_guild_id:
+        if channel.guild.id != staff_guild_id:
             return False
         member = channel.guild.get_member(user.id)
         if not member or member.bot:
@@ -52,7 +52,7 @@ class ClaimsMixin:
             data = await self.config.channel(channel).all()
         departments = await self.config.guild(channel.guild).departments()
         department = departments.get(data.get("department"), {})
-        role_id = department.get("role_id")
+        role_id = data.get("escalation_id") or department.get("role_id")
         return bool(role_id and role_id != channel.guild.id and any(role.id == role_id for role in member.roles))
 
     async def can_reply_to_ticket(self, channel, user):
@@ -99,8 +99,8 @@ class ClaimsMixin:
                 invites[str(member.id)] = dict(inviter_id=claimant.id, message_id=message.id, expires=time.time() + 86400)
 
     async def accept_assignee_invite(self, channel, user_id):
-        if not channel:
-            raise ValueError("This ticket no longer exists.")
+        if not channel or await self.bot.cog_disabled_in_guild(self, channel.guild):
+            raise ValueError("This ticket is unavailable.")
         async with self._claim_lock:
             data = await self.config.channel(channel).all()
             invitation = data.get("assignee_invites", {}).get(str(user_id))
@@ -126,15 +126,18 @@ class ClaimsMixin:
                     stored["co_assignees"].append(user_id)
                 stored["assignee_invites"].pop(str(user_id), None)
 
+    async def restore_overwrite(self, channel, member, data):
+        previous = data.get("assignee_access_grants", {}).get(str(member.id))
+        if previous is not None:
+            overwrite = discord.PermissionOverwrite.from_pair(discord.Permissions(previous[0]), discord.Permissions(previous[1]))
+            await channel.set_permissions(member, overwrite=None if overwrite.is_empty() else overwrite, reason="Removed ticket co-assignee")
+
     async def remove_assignee(self, channel, claimant, member):
         async with self._claim_lock:
             data = await self.config.channel(channel).all()
             if data.get("claimed_by") != claimant.id:
                 raise ValueError("Only the claimant can remove co-assignees.")
-            previous = data.get("assignee_access_grants", {}).get(str(member.id))
-            if previous is not None:
-                overwrite = discord.PermissionOverwrite.from_pair(discord.Permissions(previous[0]), discord.Permissions(previous[1]))
-                await channel.set_permissions(member, overwrite=None if overwrite.is_empty() else overwrite, reason="Removed ticket co-assignee")
+            await self.restore_overwrite(channel, member, data)
             async with self.config.channel(channel).all() as stored:
                 stored["co_assignees"] = [uid for uid in stored["co_assignees"] if uid != member.id]
                 stored["assignee_invites"].pop(str(member.id), None)

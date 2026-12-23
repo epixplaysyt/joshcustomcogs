@@ -1,1 +1,30 @@
 These cogs are made specifically for my own bots.
+
+## Upgrading the cogs
+
+Back up Red's data before upgrading. Replace `[p]` with the bot's prefix. Run credential setup in a DM with the bot and keep application uploads in a private staff channel.
+
+| Cog | What to check |
+| --- | --- |
+| AdvancedMod | Review past automated bans against the thresholds that were in effect. Older versions could turn temporary escalations into permanent bans. This upgrade does not change those bans. For old timers without a matching case ID, check the moderation channel and confirm the current Discord ban manually. Verified temporary bans still expire while the cog is disabled. |
+| Ticketmail | Ensure the staff destination is set. Running `[p]modmailset setdefault` in a different server **moves open tickets**. Local managers retain this authority. Choose private department roles. Transfer or close open tickets before changing a department's role. Transfers and escalations replace ticket overwrites and release claims. |
+| DMUtils | Staff sessions last up to 24 hours and end on restart. When a ticket and a staff session are open together, reply directly to the relevant message. Plain `stop` ends the staff session. |
+| Autorole and Last to Leave | Re-save `[p]roleauto trigger`, `[p]roleauto replacement` and `[p]ltl setup` with a manager who can manage the selected roles. Give event participants a dedicated low-privilege role. Check pre-upgrade event roles manually because their original ownership is unknown. |
+| EventBoard | The bot owner must reapprove the HTTPS endpoint with `[p]eventset url <url>`. Initial approval and changes of origin clear the saved token. In DM use `[p]set api orbit_<guild_id> token <token>`, then run `[p]eventset token` in that server. Grant Read Message History to update the existing board. |
+| Roblox audit | To set or rotate a key, the bot owner uses `[p]set api roblox_<guild_id> api_key <key>` in DM and `[p]rblxaudit setkey` in the server. EventBoard and Roblox audit remove the temporary shared key after import. |
+| PrizeLogger | Use `[p]clickupset key <key>` in DM. Configure `[p]clickupset discordfield <field_id>` with a trusted ClickUp **text** field containing exact Discord IDs for externally created tasks. Tasks without a stored recipient or this field skip delivery. |
+| AppReader | Keep a secure source copy of the CSV. Loading the cog removes old raw CSV copies from Red Config. Parsed applications and votes remain. Supply one `Discord Username` column and a staff-verified `Discord ID` column for delivery. Use `[p]replaceapps <department>` with the full batch to link older entries. Check recipient IDs in the DM preview before confirming. All current human readers must vote for automatic acceptance. |
+| Wordle | Set answers via `/setwordle`. Reopen with `/wordle` for server-specific buttons. An old same-day game carries over only when its server can be determined unambiguously. |
+| QuotaTracker | The main tracking server, cross-server queries and shared navigation are intentional. Restrict command access to trusted staff. The rollover fix prevents new duplicate entries and leaves old history intact. |
+| ServerGuard and Components | Attach images directly for `[p]serverguard addhash`. JSON uploads are capped at 64 KiB. Use link buttons for messages posted through Components. |
+| DynaBoard | Republish existing boards once to register their message IDs for automatic menu refresh. |
+
+Red's bundled Mod and Warnings overlap AdvancedMod commands including `ban`, `kick`, `warn`, `warnings` and `unwarn`. Audio overlaps DMUtils commands `stop` and `search`. Avoid loading overlapping command providers together.
+
+## Data and recovery
+
+Each cog's `info.json` describes its stored data. Use Red's deletion process for linked applications, votes, quota records, DMUtils receipts, game data and reporter identifiers. Legacy applications without IDs need manual review. Active ticket routing and event ownership remain available for cleanup. Moderation records, evidence, appeals and payout records remain for staff review and reconciliation. Set retention separately for Discord messages, uploaded CSVs, ClickUp and backups.
+
+Ticketmail imports only DMs linked to the current ticket. Ask users to resubmit older unlinked material. A failed archive leaves the ticket open. Text-only close omits attachments. ModmailerViewer caches archives for up to 28 days and reconciles deletions after a successful Discord history scan.
+
+See [the test instructions](tests/README.md) for the offline regression suite.

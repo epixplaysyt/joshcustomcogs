@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "AuditLogger",
+    "short": "Monitor Roblox group and Discord audit events.",
+    "description": "Monitor Roblox group and Discord audit events.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Stores configuration and recent event fingerprints. Posted audit logs remain in Discord."
+}

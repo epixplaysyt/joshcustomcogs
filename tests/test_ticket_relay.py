@@ -10,6 +10,7 @@ from test_regressions import guild, interaction, make_cog
 async def relay_ticket(make_cog):
     cog = make_cog("ticketmail.ticketmail")
     g = guild()
+    await cog.config.default_guild_id.set(g.id)
     channel = Obj(
         id=10, guild=g, name="ticket", created_at=discord.utils.utcnow(),
         permissions_for=lambda member: discord.Permissions.all(),
@@ -153,6 +154,7 @@ async def test_text_only_archive_keeps_deleted_message_and_skips_file_download(m
     monkeypatch.setattr("ticketmail.transcripts.fetch_avatars", avatars)
     i = interaction(g, allowed=True)
     i.channel = channel
+    i.edit_original_response = AsyncMock()
     await cog.ticket_close.callback(cog, i, text_only=True, silent=True)
     html = archive.send.call_args.kwargs["file"].fp.getvalue().decode()
     assert "Message deleted by sender" in html and "Original message remains" in html

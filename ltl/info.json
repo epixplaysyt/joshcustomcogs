@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "LastToLeave",
+    "short": "Host Last to Leave voice events.",
+    "description": "Host Last to Leave voice events.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Stores the configuring member ID and event roster. Participant and granted role IDs are cleared after elimination and successful cleanup."
+}
