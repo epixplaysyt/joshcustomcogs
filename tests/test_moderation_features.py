@@ -145,6 +145,7 @@ def staff(user_id, admin=False):
 async def claimed_ticket(make_cog):
     cog = make_cog('ticketmail.ticketmail')
     g = guild()
+    await cog.config.default_guild_id.set(g.id)
     members = {uid: staff(uid, admin=uid == 3) for uid in (1, 2, 3, 4)}
     for member in members.values():
         member.guild = g

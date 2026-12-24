@@ -4,7 +4,8 @@ import aiohttp
 from discord.ext import tasks
 import logging
 import json
-import io
+import asyncio
+from yarl import URL
 from datetime import datetime, timezone, timedelta
 
 log = logging.getLogger("red.eventboard")
@@ -19,6 +20,7 @@ class EventBoard(commands.Cog):
         default_guild = {
             "api_url": "https://instance.planetaryapp.cloud/api/public/v1/workspace/YOUR_ID/sessions/upcoming?limit=50&page=1",
             "api_token": "",
+            "approved_origin": "",
             "channel_id": None,
             "message_id": None,
             "embed_color": 0x2596be,
@@ -36,7 +38,7 @@ class EventBoard(commands.Cog):
             for guild_id in await self.config.all_guilds():
                 try:
                     guild = self.bot.get_guild(guild_id)
-                    if guild:
+                    if guild and not await self.bot.cog_disabled_in_guild(self, guild):
                         await self._run_board_update(guild)
                 except Exception as e:
                     log.error(f"EventBoard error updating guild {guild_id}: {e}")
@@ -49,10 +51,42 @@ class EventBoard(commands.Cog):
 
     async def _run_board_update(self, guild: discord.Guild) -> tuple[bool, str]:
         """Internal helper to process the API request. Returns (success_bool, status_message)"""
+        async with self.config.guild(guild).message_id.get_lock():
+            return await self._refresh(guild)
+
+    @staticmethod
+    def _origin(url):
+        parsed = URL(url)
+        if parsed.scheme != "https" or not parsed.host or parsed.user is not None or parsed.fragment:
+            raise ValueError("Choose an HTTPS endpoint without credentials or fragments.")
+        return str(parsed.origin())
+
+    async def _fetch(self, data):
+        origin = self._origin(data["api_url"])
+        if origin != data["approved_origin"]:
+            raise ValueError("The bot owner must approve the endpoint using eventset url.")
+        headers = {}
+        if data["api_token"]:
+            headers["Authorization"] = "Bearer " + data["api_token"]
+        async with aiohttp.ClientSession() as session:
+            async with session.get(data["api_url"], headers=headers, timeout=10, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise ValueError(f"Orbit returned HTTP {response.status}.")
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    body.extend(chunk)
+                    if len(body) > 2 * 1024 * 1024:
+                        raise ValueError("Orbit response exceeded 2 MiB.")
+                result = json.loads(body)
+        if not isinstance(result, dict) or not isinstance(result.get("sessions"), list):
+            raise ValueError("Unexpected Orbit response format.")
+        return result
+
+    async def _refresh(self, guild):
         data = await self.config.guild(guild).all()
         channel_id = data["channel_id"]
         api_url = data["api_url"]
-        api_token = data["api_token"]
+
         
         if not channel_id:
             return False, "Configuration Error: Destination channel has not been set yet via `!eventset channel`."
@@ -67,20 +101,12 @@ class EventBoard(commands.Cog):
         if not perms.send_messages or not perms.embed_links:
             return False, f"Permission Error: Bot is missing 'Send Messages' or 'Embed Links' in {channel.mention}."
 
-        headers = {}
-        if api_token:
-            headers["Authorization"] = f"Bearer {api_token}"
-
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.get(api_url, headers=headers, timeout=10) as response:
-                    if response.status in (401, 403):
-                        return False, f"API Error: Unauthorized (Status {response.status}). Check if your token is valid."
-                    if response.status != 200:
-                        return False, f"API Error: Received unexpected status code {response.status} from Orbit server."
-                    sessions_data = await response.json()
-            except Exception as e:
-                return False, f"Exception Error encountered while fetching data: {str(e)}"
+        if not perms.read_message_history:
+            return False, "Read Message History is required to update the event board."
+        try:
+            sessions_data = await self._fetch(data)
+        except (ValueError, aiohttp.ClientError, TimeoutError):
+            return False, "Orbit request failed. Check owner approval, API status and credentials."
 
         upcoming_events = []
         sessions_list = sessions_data.get("sessions", [])
@@ -104,7 +130,7 @@ class EventBoard(commands.Cog):
                             
                     upcoming_events.append(item)
 
-        events_text = ""
+        entries = []
         if upcoming_events:
             for event in upcoming_events[:8]:
                 name = event.get("name") or "Unnamed Event"
@@ -162,12 +188,10 @@ class EventBoard(commands.Cog):
                     else:
                         desc_snippet = ""
                 
-                events_text += f"• {title_display}\n📅 {time_str}\n👤 Host: {host}{desc_snippet}\n\n"
+                entries.append(f"• {title_display[:400]}\n📅 {time_str[:150]}\n👤 Host: {str(host)[:120]}{desc_snippet}")
         else:
-            events_text = "*No upcoming community events scheduled at the moment. Check back soon!*\n\n"
-
-        now_ts = int(now.timestamp())
-        events_text += f"*Last updated: <t:{now_ts}:R>*"
+            entries.append("*No upcoming community events scheduled.*")
+        entries.append(f"*Last updated: <t:{int(now.timestamp())}:R>*")
 
         embed = discord.Embed(
             title="📅 Events",
@@ -187,10 +211,17 @@ class EventBoard(commands.Cog):
             "participate in upcoming activities."
         )
         embed.add_field(name="What will you find here?", value=info_field_value, inline=False)
-        schedule = events_text[:4000]
-        for index in range(0, len(schedule), 1024):
-            embed.add_field(name="🗓️ Upcoming Schedule" if index == 0 else "Schedule (continued)", value=schedule[index:index + 1024], inline=False)
-        
+        schedule = ""
+        for entry in entries:
+            if len(schedule) + len(entry) + 2 > 1024:
+                embed.add_field(name="Upcoming schedule" if len(embed.fields) == 1 else "Continued", value=schedule, inline=False)
+                schedule = ""
+            if len(embed) + len(schedule) + len(entry) > 5500:
+                break
+            schedule = (schedule + "\n\n" + entry).strip()
+        if schedule:
+            embed.add_field(name="Upcoming schedule" if len(embed.fields) == 1 else "Continued", value=schedule, inline=False)
+
         avatar_url = guild.icon.url if guild.icon else None
         embed.set_footer(
             text="Copyright © MM Tech Studios:\nhttps://discord.com/invite/DVaRQRQRcB",
@@ -202,7 +233,9 @@ class EventBoard(commands.Cog):
         if message_id:
             try:
                 msg = await channel.fetch_message(message_id)
-            except (discord.NotFound, discord.Forbidden):
+            except discord.Forbidden:
+                return False, "Cannot read the existing board. Check channel permissions."
+            except discord.NotFound:
                 msg = None
         
         if msg:
@@ -228,25 +261,42 @@ class EventBoard(commands.Cog):
     @eventset.command(name="channel")
     async def eventset_channel(self, ctx, channel: discord.TextChannel):
         """Configure the destination target text channel."""
-        await self.config.guild(ctx.guild).channel_id.set(channel.id)
-        await self.config.guild(ctx.guild).message_id.set(None)
+        group = self.config.guild(ctx.guild)
+        async with group.message_id.get_lock():
+            await group.channel_id.set(channel.id)
+            await group.message_id.set(None)
         await ctx.send(f"✅ Event board channel set to {channel.mention}.")
 
     @eventset.command(name="url")
+    @commands.is_owner()
     async def eventset_url(self, ctx, url: str):
-        """Define the Orbit sessions endpoint URL."""
-        await self.config.guild(ctx.guild).api_url.set(url)
-        await ctx.send(f"✅ Orbit endpoint synchronized to:\n`{url}`")
+        """Approve the exact HTTPS endpoint. Changing origin removes the old token."""
+        try:
+            origin = self._origin(url)
+        except ValueError:
+            return await ctx.send("Provide an HTTPS URL without credentials or fragments.")
+        group = self.config.guild(ctx.guild)
+        async with group.message_id.get_lock(), group.all() as data:
+            if data["approved_origin"] != origin:
+                data["api_token"] = ""
+            data.update(api_url=url, approved_origin=origin)
+        await ctx.send(f"Approved Orbit endpoint on {origin}.")
 
     @eventset.command(name="token")
-    async def eventset_token(self, ctx, token: str):
-        """Provide authorization credentials to bypass private instance restrictions."""
-        await self.config.guild(ctx.guild).api_token.set(token)
-        try:
-            await ctx.message.delete()
-            await ctx.send("✅ Orbit API token processed securely.")
-        except discord.Forbidden:
-            await ctx.send("✅ Orbit API token processed.")
+    @commands.is_owner()
+    async def eventset_token(self, ctx):
+        """Import a privately saved Red API token for this origin."""
+        group = self.config.guild(ctx.guild)
+        async with group.message_id.get_lock():
+            if not await group.approved_origin():
+                return await ctx.send("Approve the URL first.")
+            service = f"orbit_{ctx.guild.id}"
+            tokens = await self.bot.get_shared_api_tokens(service)
+            if not tokens.get("token"):
+                return await ctx.send(f"In DM use [p]set api {service} token YOUR_TOKEN then rerun this command.")
+            await group.api_token.set(tokens["token"])
+            await self.bot.remove_shared_api_tokens(service, "token")
+        await ctx.send("Orbit token imported.")
 
     @eventset.command(name="color")
     async def eventset_color(self, ctx, color: discord.Color):
@@ -266,37 +316,13 @@ class EventBoard(commands.Cog):
 
     @eventset.command(name="debug")
     async def eventset_debug(self, ctx):
-        """Fetches the raw JSON API response directly and outputs it for troubleshooting."""
-        await ctx.typing()
-        data = await self.config.guild(ctx.guild).all()
-        api_url = data["api_url"]
-        api_token = data["api_token"]
+        """Report endpoint health without exposing response data."""
+        try:
+            data = await self._fetch(await self.config.guild(ctx.guild).all())
+        except (ValueError, aiohttp.ClientError, TimeoutError):
+            return await ctx.send("Orbit request failed. Check URL approval, service status and credentials.")
+        await ctx.send(f"Orbit returned {len(data['sessions'])} sessions.")
 
-        if not api_url or "YOUR_ID" in api_url:
-            return await ctx.send("❌ Setup error: API URL is not configured.")
-
-        headers = {}
-        if api_token:
-            headers["Authorization"] = f"Bearer {api_token}"
-
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.get(api_url, headers=headers, timeout=10) as response:
-                    raw_text = await response.text()
-                    try:
-                        parsed_json = json.loads(raw_text)
-                        formatted_json = json.dumps(parsed_json, indent=2)
-                    except Exception:
-                        formatted_json = raw_text
-                    
-                    if len(formatted_json) < 1950:
-                        await ctx.send(f"🛰️ **Raw API Response Data:**\n```json\n{formatted_json}\n```")
-                    else:
-                        data_stream = io.BytesIO(formatted_json.encode("utf-8"))
-                        discord_file = discord.File(data_stream, filename="orbit_debug_dump.json")
-                        await ctx.send("🛰️ **Raw API Response Data (Too large for chat, sent as file):**", file=discord_file)
-            except Exception as e:
-                await ctx.send(f"❌ Debug connection attempt threw an exception error:\n```text\n{str(e)}\n```")
 
 async def setup(bot):
     await bot.add_cog(EventBoard(bot))

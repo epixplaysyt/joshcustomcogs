@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "JsonEmbeds",
+    "short": "Post validated Discord messages and link buttons.",
+    "description": "Post validated Discord messages and link buttons.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Stores no user data locally. Posted content remains on Discord."
+}

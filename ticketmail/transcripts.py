@@ -13,6 +13,9 @@ import aiohttp
 from .relay import reply_message_id
 
 
+MAX_HTML = 25 * 1024 * 1024
+
+
 class TranscriptAttachmentError(Exception):
     pass
 
@@ -82,11 +85,20 @@ def format_size(size):
         size /= 1024
 
 
-async def attachment_card(attachment):
+def check_size(size):
+    if size > MAX_HTML:
+        raise TranscriptAttachmentError("The expanded transcript exceeds the viewer limit of 25 MiB.")
+
+
+async def attachment_card(attachment, remaining=MAX_HTML):
+    if getattr(attachment, "size", 0) > remaining:
+        raise TranscriptAttachmentError("The attachments exceed the transcript budget.")
     try:
         data = await attachment.read()
     except Exception as exc:
         raise TranscriptAttachmentError(f"Could not archive attachment {attachment.filename!r}. The original ticket must be kept.") from exc
+    if len(data) > remaining:
+        raise TranscriptAttachmentError("The attachments exceed the transcript budget.")
     name = escape(attachment.filename, quote=True)
     content_type = (attachment.content_type or "").split(";")[0].lower()
     image_types = {"image/png", "image/jpeg", "image/gif", "image/webp"}
@@ -105,7 +117,10 @@ async def attachment_card(attachment):
         mime = detected_image
     elif mime in image_types:
         mime = "application/octet-stream"
-    encoded = base64.b64encode(data).decode("ascii")
+    copies = 2 if mime in media_types else 1
+    if ((len(data) + 2) // 3) * 4 * copies > remaining:
+        raise TranscriptAttachmentError("The embedded files exceed the transcript budget.")
+    encoded = await asyncio.to_thread(lambda: base64.b64encode(data).decode("ascii"))
     uri = f"data:{mime};base64,{encoded}"
     preview = ""
     if mime in image_types:
@@ -129,6 +144,7 @@ main{min-width:0}.topbar{height:54px;display:flex;align-items:center;gap:12px;pa
 
 
 async def render_transcript(cog, channel, owners_text, closer_display, reason, ticket_id, *, text_only=False):
+    used = 0
     records = []
     avatars = {}
     avatar_slots = []
@@ -184,7 +200,9 @@ async def render_transcript(cog, channel, owners_text, closer_display, reason, t
             if text_only:
                 attachments.append(f'<div class="external">Attachment omitted: {escape(attachment.filename)}</div>')
             else:
-                attachments.append(await attachment_card(attachment))
+                card = await attachment_card(attachment, MAX_HTML - used)
+                used += len(card.encode())
+                attachments.append(card)
             attachment_count += 1
         timestamp = message.created_at.strftime("%H:%M UTC")
         initial = escape(name[:1].upper())
@@ -197,6 +215,8 @@ async def render_transcript(cog, channel, owners_text, closer_display, reason, t
         reply_id = reply_message_id(message)
         reply = f'<div class="external"><a href="#message-{reply_id}">Jump to replied message</a></div>' if reply_id else ""
         records.append(f'<article{anchor} class="message {"staff" if staff else ""}"><div class="avatar">{initial}</div><div class="msg-body"><div class="msg-header"><span class="username">{escape(name)}</span>{badge}<time class="timestamp">{timestamp}</time></div>{reply}<div class="content">{escape(content)}</div>{"".join(embeds)}{"".join(attachments)}</div></article>')
+        used += len(records[-1].encode()) - (sum(len(item.encode()) for item in attachments) if not text_only else 0)
+        check_size(used)
         count += 1
     if not text_only:
         urls = list(dict.fromkeys(slot[2] for slot in avatar_slots if slot[2]))[:100]
@@ -204,6 +224,8 @@ async def render_transcript(cog, channel, owners_text, closer_display, reason, t
         for index, token, url, author_name, fallback in avatar_slots:
             picture = avatars.get(url)
             avatar = f'<img src="{picture}" alt="{escape(author_name, quote=True)}" style="width:100%;height:100%;object-fit:cover">' if picture else fallback
+            used += len(avatar.encode()) - len(token)
+            check_size(used)
             records[index] = records[index].replace(token, avatar)
     name = escape(channel.name)
     guild_name = escape(channel.guild.name)
@@ -214,11 +236,16 @@ async def render_transcript(cog, channel, owners_text, closer_display, reason, t
     )
     html = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src data:; base-uri 'none'; form-action 'none'"><title>#{name} · {title}</title><style>{STYLE}</style></head><body><div class="app"><aside class="sidebar"><div class="server">{guild_name}</div><div class="section">Ticket archive</div><div class="channel"><span class="hash">#</span>{name}</div><p class="sidebar-note">A saved copy of this support conversation.<br><br>{archive_note}</p></aside><main><header class="topbar"><strong><span class="hash">#</span>{name}</strong><small>Ticket {title}</small></header><section class="intro"><div class="channel-icon">#</div><h1>{name}</h1><p>Support conversation in {guild_name}</p><div class="metadata"><span>Participants <b>{escape(owners_text)}</b></span><span>Closed by <b>{escape(closer_display)}</b></span><span><b>{count}</b> messages · <b>{attachment_count}</b> attachments</span></div><div class="reason">Closure reason: {escape(reason)}</div></section><section class="messages">{"".join(records)}</section><footer class="end">End of transcript · {datetime.datetime.now(datetime.timezone.utc).strftime('%d %B %Y, %H:%M UTC')}</footer></main></div></body></html>'''
     data = html.encode("utf-8")
-    limit = getattr(channel.guild, "filesize_limit", 10 * 1024 * 1024)
+    check_size(len(data))
+    limit = min(MAX_HTML, getattr(channel.guild, "filesize_limit", 10 * 1024 * 1024))
     if len(data) > limit:
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-            bundle.writestr(f"transcript_{ticket_id}.html", data)
+        def compress():
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as bundle:
+                bundle.writestr(f"transcript_{ticket_id}.html", data)
+            return stream
+
+        archive = await asyncio.to_thread(compress)
         if archive.tell() <= limit:
             archive.seek(0)
             return discord.File(archive, filename=f"transcript_{ticket_id}.zip")

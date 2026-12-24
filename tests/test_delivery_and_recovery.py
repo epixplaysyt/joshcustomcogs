@@ -19,10 +19,14 @@ async def test_all_extensions_load_in_red(make_cog, monkeypatch, tmp_path):
     monkeypatch.setattr(data_manager, 'basic_config', {'DATA_PATH': str(tmp_path), 'COG_PATH_APPEND': 'cogs', 'CORE_PATH_APPEND': 'core', 'STORAGE_TYPE': 'JSON', 'STORAGE_DETAILS': {}})
     bot = Red(cli_flags=parse_cli_flags([]))
     await bot._async_setup_hook()
+    from redbot.core import modlog
+    await modlog._init(bot)
     try:
         for module in COGS:
             await bot.load_extension(importlib.util.find_spec(module.split('.')[0]))
         assert len(bot.cogs) == len(COGS)
+        assert await modlog.get_casetype("timeout")
+        assert await modlog.get_casetype("warning_removed")
         assert 'modmail' in bot.tree._disabled_global_commands
         assert 'guessopen' in bot.tree._disabled_global_commands
     finally:
@@ -40,7 +44,12 @@ async def test_event_schedule_fits_discord_limits(make_cog, monkeypatch):
         status = 200
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def json(self): return {'sessions': events}
+        @property
+        def content(self):
+            return self
+        async def iter_chunked(self, size):
+            import json
+            yield json.dumps({"sessions": events}).encode()
     class Session:
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
@@ -51,6 +60,7 @@ async def test_event_schedule_fits_discord_limits(make_cog, monkeypatch):
     g.get_channel.return_value = channel
     await cog.config.guild(g).channel_id.set(10)
     await cog.config.guild(g).api_url.set('https://example.com/events')
+    await cog.config.guild(g).approved_origin.set('https://example.com')
     success, _ = await cog._run_board_update(g)
     assert success
     embed = channel.send.call_args.kwargs['embed']
@@ -100,6 +110,7 @@ async def test_ticket_migration_preserves_source_on_copy_failure(make_cog):
 async def test_anonymous_ticket_reply_has_no_staff_profile_link(make_cog):
     cog = make_cog('ticketmail.ticketmail')
     g = guild()
+    await cog.config.default_guild_id.set(g.id)
     channel = SimpleNamespace(id=10, guild=g, send=AsyncMock(return_value=SimpleNamespace(id=123)), permissions_for=lambda member: discord.Permissions.all())
     await cog.config.channel(channel).owner_ids.set([42])
     user = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=200, channel=SimpleNamespace(id=12))))
@@ -136,12 +147,16 @@ async def test_newcomer_does_not_count_as_last_to_leave_winner(make_cog):
 async def test_failed_replacement_role_preserves_trigger_role(make_cog):
     cog = make_cog('autorole.roleautomation')
     g = guild()
-    trigger = SimpleNamespace(id=1)
-    g.get_role.return_value = Mock()
+    g.owner_id = 42
+    g.get_member.return_value = SimpleNamespace(id=42)
+    trigger = Mock(id=1, guild=g, is_assignable=Mock(return_value=True))
+    g.get_role.return_value = Mock(id=2, guild=g, is_assignable=Mock(return_value=True))
+    await cog.config.guild(g).configured_by.set(dict(trigger_role=42, replacement_role=42))
     await cog.config.guild(g).trigger_role.set(1)
     await cog.config.guild(g).replacement_role.set(2)
-    member = SimpleNamespace(guild=g, roles=[trigger], add_roles=AsyncMock(side_effect=discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'denied')), remove_roles=AsyncMock())
+    member = SimpleNamespace(id=51, guild=g, roles=[trigger], add_roles=AsyncMock(side_effect=discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'denied')), remove_roles=AsyncMock())
     await cog.on_member_update(SimpleNamespace(roles=[]), member)
+    member.add_roles.assert_awaited_once()
     member.remove_roles.assert_not_awaited()
 
 
@@ -157,22 +172,20 @@ async def test_plain_stop_closes_dm_conversation(make_cog):
 
 
 @pytest.mark.asyncio
-async def test_wordle_old_button_starts_today_instead_of_reusing_completion(make_cog):
+async def test_wordle_old_button_cannot_overwrite_todays_game(make_cog):
     cog = make_cog('wordle.wordle')
     g = guild()
-    user = SimpleNamespace(id=42)
-    cog.bot.get_user.return_value = user
+    g.get_member.return_value = SimpleNamespace(id=42)
     cog.bot.get_guild.return_value = g
-    await cog.config.guild(g).secret_word.set('METRO')
-    await cog.config.guild(g).validate_word.set(False)
-    await cog.config.user(user).date.set('2000-01-01')
-    await cog.config.user(user).completed.set(True)
-    i = interaction(g)
-    await cog.process_guess(i, 42, 'TRAIN')
-    data = await cog.config.user(user).all()
-    assert data['date'] == cog.get_today_string()
-    assert data['guesses'] == ['TRAIN']
-    assert data['start_time'] is not None
+    group = cog.config.guild(g)
+    await group.validate_word.set(False)
+    today = cog.get_today_string()
+    await group.games.set({today: {"42": cog._new_game(today)}})
+    i = interaction()
+    await cog.process_guess(i, 42, "TRAIN", (g.id, "2000-01-01", 0))
+    assert (await group.games())[today]["42"]["guesses"] == []
+    await cog.process_guess(i, 42, "TRAIN", (g.id, today, 0))
+    assert (await group.games())[today]["42"]["guesses"] == ["TRAIN"]
 
 
 @pytest.mark.asyncio

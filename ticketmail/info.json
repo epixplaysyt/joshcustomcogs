@@ -2,7 +2,7 @@
     "author": ["josh"],
     "description": "A single-server Modmail ticket system featuring HTML transcripts, anonymous logging badges, department routing, and role-immunity defenses.",
     "disabled": false,
-    "end_user_data_statement": "This cog stores user, channel and message IDs and reaction state in the bot's local configuration to link active support tickets and DMs. Pending response timestamps are kept for active tickets and used to calculate department totals. When a ticket is closed, its channel configuration, message links, and response tracking are cleared. HTML transcripts are archived to a configured Discord channel and are not saved locally on the host machine.",
+    "end_user_data_statement": "Stores participant and staff IDs, access grants, routing, relay and schedule data for open tickets. Ticket counts and last contact time remain until deletion. Transcripts and staff logs are retained in Discord.",
     "hidden": false,
     "install_msg": "Modmail loaded successfully. Make sure to set your log channel using `[prefix]modmailset logchannel` and map your categories using `[prefix]modmailset department set` before opening tickets. Sync slash commands using `[prefix]tree sync`.",
     "name": "Modmail",
@@ -12,4 +12,3 @@
     "tags": ["modmail", "tickets", "support", "moderation"],
     "type": "COG"
 }
-

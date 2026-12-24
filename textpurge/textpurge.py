@@ -16,18 +16,21 @@ class TextPurge(commands.Cog):
         
         Usage: [p]purgetext <number_of_messages>
         """
-        if limit <= 0:
-            return await ctx.send("Please specify a number greater than 0.")
-        
-        try:
-            await ctx.message.delete()
-        except discord.HTTPException:
-            pass
+        if not 1 <= limit <= 500:
+            return await ctx.send("Choose a scan limit between 1 and 500.")
+        tickets = self.bot.get_cog("Modmail")
+        if tickets and await tickets._ticket_users(ctx.channel):
+            return await ctx.send("Text purge is disabled in active tickets.")
+        if not ctx.message.attachments:
+            try:
+                await ctx.message.delete()
+            except discord.HTTPException:
+                pass
 
         def is_without_attachment(message: discord.Message) -> bool:
-            return len(message.attachments) == 0
+            return bool(message.content) and not (message.attachments or message.pinned or message.embeds or message.stickers or message.is_system())
 
-        deleted = await ctx.channel.purge(limit=limit, check=is_without_attachment)
+        deleted = await ctx.channel.purge(limit=limit, before=ctx.message, check=is_without_attachment)
 
         await ctx.send(
             f"Cleared {len(deleted)} text-only message(s). Preserved all messages with attachments.",

@@ -65,7 +65,7 @@ class RoleService:
         if not isinstance(uid, str) or not uid.isascii() or not uid.isdecimal() or not 15 <= len(uid) <= 20:
             raise web.HTTPBadRequest()
         guild = self.cog.bot.get_guild(self.guild_id)
-        if not guild:
+        if not guild or await self.cog.bot.cog_disabled_in_guild(self.cog, guild):
             raise web.HTTPServiceUnavailable()
         try:
             member = await guild.fetch_member(int(uid))

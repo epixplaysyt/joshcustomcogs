@@ -16,6 +16,7 @@ class PayoutTracker(commands.Cog):
         default_global = {
             "api_key": None,
             "list_id": None,
+            "cf_discord": None,
             "cf_roblox": None,
             "cf_prize": None,
             "cf_category": None,
@@ -27,6 +28,7 @@ class PayoutTracker(commands.Cog):
         }
         self.config.register_global(**default_global)
         self.config.register_guild(**default_guild)
+        self._sync_lock = asyncio.Lock()
         self.check_tasks_loop.start()
 
     def cog_unload(self):
@@ -38,9 +40,16 @@ class PayoutTracker(commands.Cog):
         pass
 
     @clickupset.command(name="key")
+    @commands.dm_only()
     async def set_api_key(self, ctx, key: str):
         await self.config.api_key.set(key)
         await ctx.send("ClickUp API Key has been saved.")
+
+    @clickupset.command(name="discordfield")
+    async def discord_field(self, ctx, field_id: str):
+        """Choose a ClickUp text field containing the recipient's Discord ID."""
+        await self.config.cf_discord.set(field_id)
+        await ctx.send("Discord ID field saved. Unlinked tasks are skipped.")
 
     @clickupset.command(name="list")
     async def set_list_id(self, ctx, list_id: str):
@@ -61,6 +70,7 @@ class PayoutTracker(commands.Cog):
         await ctx.send(f"Payout role has been set to `{role.name}`.")
 
     @commands.command()
+    @commands.guild_only()
     async def logpayout(self, ctx, user: discord.Member, roblox_username: str, prize: str, *, prize_category: str):
         role_id = await self.config.guild(ctx.guild).payout_role()
         if not role_id:
@@ -92,41 +102,33 @@ class PayoutTracker(commands.Cog):
             ]
         }
 
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=payload, headers=headers) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    task_id = data.get("id")
-                    due_date = data.get("due_date")
-                    
-                    display_status = self.determine_display_status("LOGGED", due_date)
-                    embed = self.build_embed(display_status, roblox_username, prize, prize_category, due_date)
-                    
-                    msg_id = None
-                    channel_id = None
-                    try:
-                        msg = await user.send(content="🎉 **Congratulations!** You have a payout logged!", embed=embed)
-                        msg_id = msg.id
-                        channel_id = msg.channel.id
-                    except discord.Forbidden:
-                        await ctx.send(f"⚠️ Task created, but could not DM {user.mention}.")
-
-                    async with self.config.tracked_tasks() as tasks_dict:
-                        tasks_dict[task_id] = {
-                            "message_id": msg_id,
-                            "channel_id": channel_id,
-                            "user_id": user.id,
-                            "status": "LOGGED",
-                            "due_date": due_date,
-                            "roblox_username": roblox_username,
-                            "prize": prize,
-                            "category": prize_category
-                        }
-                        
-                    await ctx.send(f"✅ Payout logged successfully for `{user.name}`!")
-                else:
-                    error_data = await response.text()
-                    await ctx.send(f"❌ Failed to create task in ClickUp. Status: {response.status}\nError: {error_data}")
+        if config["cf_discord"]:
+            payload["custom_fields"].append({"id": config["cf_discord"], "value": str(user.id)})
+        async with self._sync_lock:
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                    async with session.post(url, json=payload, headers=headers, allow_redirects=False) as response:
+                        if response.status not in (200, 201):
+                            return await ctx.send(f"ClickUp returned HTTP {response.status}. Check the task list before retrying.")
+                        task = await response.json()
+            except (aiohttp.ClientError, TimeoutError, ValueError):
+                return await ctx.send("Creation could not be verified. Check ClickUp before retrying.")
+            if not task.get("id"):
+                return await ctx.send("ClickUp omitted the task ID. Check the list before retrying.")
+            task_id = str(task["id"])
+            record = dict(user_id=user.id, guild_id=ctx.guild.id, status="LOGGED",
+                          due_date=task.get("due_date"), roblox_username=roblox_username,
+                          prize=prize, category=prize_category, message_id=None)
+            await self.config.tracked_tasks.set_raw(task_id, value=record)
+            display = self.determine_display_status("LOGGED", record["due_date"])
+            embed = self.build_embed(display, roblox_username, prize, prize_category, record["due_date"])
+            try:
+                msg = await user.send(content="🎉 **Congratulations!** You have a payout logged!", embed=embed)
+            except discord.HTTPException:
+                return await ctx.send(f"Task {task_id} created. DM queued for retry.")
+            record.update(message_id=msg.id, channel_id=msg.channel.id)
+            await self.config.tracked_tasks.set_raw(task_id, value=record)
+        await ctx.send(f"Payout logged for {user.name} (task {task_id}).")
 
     def build_embed(self, display_status, roblox_username, prize, category, due_date=None):
         color_map = {
@@ -178,15 +180,12 @@ class PayoutTracker(commands.Cog):
                     return str(val)
         return "N/A"
 
-    def find_user_by_name(self, username):
-        username = username.strip()
-        for user in self.bot.users:
-            if user.name == username or str(user) == username:
-                return user
-        return None
-
     @tasks.loop(minutes=5)
     async def check_tasks_loop(self):
+        async with self._sync_lock:
+            await self._poll()
+
+    async def _poll(self):
         config = await self.config.all()
         if not config["api_key"] or not config["list_id"]:
             return
@@ -195,7 +194,10 @@ class PayoutTracker(commands.Cog):
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 page = 0
                 while True:
-                    async with session.get(url, headers={"Authorization": config["api_key"]}, params={"include_closed": "true", "page": page}) as response:
+                    async with session.get(url, headers={"Authorization": config["api_key"]}, params={"include_closed": "true", "page": page}, allow_redirects=False) as response:
+                        if 300 <= response.status < 400:
+                            log.warning("Unexpected ClickUp redirect. Poll skipped.")
+                            return
                         response.raise_for_status()
                         data = await response.json()
                     api_tasks = data.get("tasks", [])
@@ -223,22 +225,26 @@ class PayoutTracker(commands.Cog):
             "prize": self.extract_custom_field(task, config["cf_prize"]),
             "category": self.extract_custom_field(task, config["cf_category"]),
         }
-        tracked = await self.config.tracked_tasks()
+        tracked = config["tracked_tasks"]
         previous = tracked.get(task_id)
         if previous:
             if all(previous.get(key) == value for key, value in record.items()) and previous.get("message_id"):
                 return
             record = {**previous, **record}
         else:
-            user = self.find_user_by_name(task.get("name", ""))
-            if not user:
+            uid = self.extract_custom_field(task, config.get("cf_discord"))
+            if not uid.isascii() or not uid.isdecimal() or not 15 <= len(uid) <= 20:
                 return
-            record["user_id"] = user.id
+            record["user_id"] = int(uid)
+        if record.get("guild_id"):
+            guild = self.bot.get_guild(record["guild_id"])
+            if not guild or await self.bot.cog_disabled_in_guild(self, guild):
+                return
         display_status = self.determine_display_status(raw_status, due_date)
         updated = await self.update_user_embed(record, display_status, due_date)
         if updated:
-            async with self.config.tracked_tasks() as tasks_dict:
-                tasks_dict[task_id] = updated
+            await self.config.tracked_tasks.set_raw(task_id, value=updated)
+            tracked[task_id] = updated
 
     async def update_user_embed(self, task_record, display_status, due_date):
         user = self.bot.get_user(task_record["user_id"]) or await self.bot.fetch_user(task_record["user_id"])

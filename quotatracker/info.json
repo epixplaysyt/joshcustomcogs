@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "QuotaTracker",
+    "short": "Count monthly staff activity and report quota history.",
+    "description": "Count monthly staff activity and report quota history.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Stores member departments, counts and monthly history until removed. Account deletion clears member records."
+}

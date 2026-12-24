@@ -1,0 +1,11 @@
+{
+    "author": [
+        "Josh"
+    ],
+    "name": "TextPurge",
+    "short": "Remove text-only messages while preserving pinned posts and media.",
+    "description": "Remove text-only messages while preserving pinned posts and media.",
+    "requirements": [],
+    "disabled": false,
+    "end_user_data_statement": "Stores no user data locally."
+}

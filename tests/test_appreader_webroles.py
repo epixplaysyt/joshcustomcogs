@@ -43,7 +43,7 @@ class TestRanks(unittest.IsolatedAsyncioTestCase):
         self.cog = object.__new__(ScoreMailer)
         self.member = NS(id=12,bot=False,pending=False,guild_permissions=NS(administrator=True),get_role=Mock(return_value=None))
         self.guild.fetch_member = AsyncMock(return_value=self.member)
-        self.cog.bot = NS(get_guild=lambda gid: self.guild, is_admin=AsyncMock(return_value=False),is_owner=AsyncMock(return_value=False))
+        self.cog.bot = NS(get_guild=lambda gid: self.guild, cog_disabled_in_guild=AsyncMock(return_value=False), is_admin=AsyncMock(return_value=False),is_owner=AsyncMock(return_value=False))
         self.cog.config = NS(guild=lambda g: NS(departments=lambda: Departments(self.data)))
 
     async def test_roles(self):
@@ -121,6 +121,9 @@ class TestRanks(unittest.IsolatedAsyncioTestCase):
             result=await client.post("/roles",json=body,headers=headers)
             self.assertEqual(await result.json(),[{"department":"art","rank":"manager"}])
             self.guild.fetch_member.assert_awaited_once_with(int(body["user"]))
+            self.cog.bot.cog_disabled_in_guild.return_value=True
+            self.assertEqual((await client.post("/roles",json=body,headers=headers)).status,503)
+            self.cog.bot.cog_disabled_in_guild.return_value=False
             self.guild.fetch_member.return_value.pending=True
             self.assertEqual(await (await client.post("/roles",json=body,headers=headers)).json(),[])
             self.assertEqual((await client.post("/roles",json=[],headers=headers)).status,400)
