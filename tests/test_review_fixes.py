@@ -3,7 +3,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock
 import pytest
 import discord
-from test_regressions import make_cog, guild, interaction
+from test_regressions import make_cog as make_cog, guild, interaction
 
 pytestmark = pytest.mark.asyncio
 
@@ -489,3 +489,157 @@ async def test_audit_alerts_only_high_or_unknown_ranks(make_cog):
         )
     finally:
         await cog.session.close()
+
+
+@pytest.mark.parametrize("session", ["absent", "expired", "active"])
+async def test_stop_routes_once_with_both_cogs(make_cog, session):
+    from test_ticket_relay import relay_ticket
+
+    ticket, g, channel = await relay_ticket(make_cog)
+    staff = make_cog("dmutils.dmutils")
+    staff.bot = ticket.bot
+    ticket.bot.get_cog.side_effect = {"DMUtils": staff, "Modmail": ticket}.get
+    user = Obj(id=42, bot=False)
+    ctx = Obj(valid=False, author=user, send=AsyncMock())
+    ticket.bot.get_context.return_value = ctx
+    await ticket.config.user(user).active_channel_id.set(channel.id)
+    ticket._relay_user_message = AsyncMock()
+    if session != "absent":
+        staff.active_conversations[42] = dict(
+            staff_id=56,
+            conversation_id="M1",
+            expires=0 if session == "expired" else float("inf"),
+        )
+    msg = Obj(
+        author=user,
+        guild=None,
+        content=" Stop ",
+        mentions=[],
+        channel=Obj(id=8, send=AsyncMock()),
+    )
+    await staff.on_message(msg)
+    await ticket.on_message(msg)
+    assert 42 not in staff.active_conversations
+    if session == "active":
+        ticket._relay_user_message.assert_not_awaited()
+        ctx.send.assert_awaited_once()
+    else:
+        ticket._relay_user_message.assert_awaited_once()
+        assert ticket._relay_user_message.await_args.args[:2] == (channel, msg)
+        ctx.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("unavailable", ["unset", "missing", "forbidden"])
+async def test_wordle_queues_until_results_can_be_published(make_cog, unavailable):
+    cog = make_cog("wordle.wordle")
+    g = guild()
+    cog.bot.guilds = [g]
+    cog.get_today_string = lambda: "2026-01-03"
+    group = cog.config.guild(g)
+    day = {"42": dict(guesses=["TRAIN"], won=True, start_time=20, finish_time=40)}
+    await group.games.set({"2026-01-02": day, "2026-01-03": {}})
+    g.get_member.return_value = Obj(display_name="Player")
+    channel = Obj(id=7, send=AsyncMock())
+    if unavailable != "unset":
+        await group.results_channel_id.set(channel.id)
+    if unavailable == "forbidden":
+        g.get_channel.return_value = channel
+        channel.send.side_effect = discord.Forbidden(
+            Obj(status=403, reason="forbidden"), "denied"
+        )
+    await cog.daily_check()
+    assert (await group.games())["2026-01-02"] == day
+    channel.send.reset_mock(side_effect=True)
+    g.get_channel.return_value = channel
+    await group.results_channel_id.set(channel.id)
+    await cog.daily_check()
+    await cog.daily_check()
+    channel.send.assert_awaited_once()
+    assert "Player" in channel.send.await_args.kwargs["embed"].description
+    assert await group.games() == {"2026-01-03": {}}
+
+
+async def test_wordle_retry_skips_already_posted_pages(make_cog):
+    cog = make_cog("wordle.wordle")
+    g = guild()
+    cog.bot.guilds = [g]
+    cog.get_today_string = lambda: "2026-01-03"
+    group = cog.config.guild(g)
+    day = {
+        "42": dict(guesses=["TRAIN"], won=True, start_time=20, finish_time=40),
+        "43": dict(guesses=["CRANE"], won=False, completed=False, results=["⬜" * 5]),
+    }
+    await group.games.set({"2026-01-02": day})
+    await group.results_channel_id.set(7)
+    g.get_member.side_effect = lambda uid: Obj(display_name=str(uid))
+    channel = Obj(id=7, send=AsyncMock(side_effect=[None, TimeoutError(), None]))
+    g.get_channel.return_value = channel
+    await cog.daily_check()
+    assert await group.games()
+    await cog.daily_check()
+    assert not await group.games()
+    assert not await group.result_pages()
+    assert [
+        call.kwargs["embed"].title.split()[2] for call in channel.send.await_args_list
+    ] == ["Leaderboard", "Unfinished", "Unfinished"]
+
+
+async def test_wordle_retention_boundary(make_cog, caplog):
+    cog = make_cog("wordle.wordle")
+    g = guild()
+    cog.bot.guilds = [g]
+    cog.get_today_string = lambda: "2026-01-08"
+    games = cog.config.guild(g).games
+    await games.set({"2025-12-31": {}, "2026-01-01": {}, "2026-01-08": {}})
+    await cog.daily_check()
+    assert set(await games()) == {"2026-01-01", "2026-01-08"}
+    assert "2025-12-31" in caplog.text
+
+
+async def test_audit_initial_limit_counts_entries_then_polls_all_new_pages(make_cog):
+    from unittest.mock import MagicMock
+
+    cog = make_cog("rblxaudit.audit_logger")
+    await cog.session.close()
+    g = guild()
+    cog.bot.guilds = [g]
+    cog.bot.wait_until_ready = AsyncMock()
+    g.get_channel.return_value = Obj(id=19)
+    group = cog.config.guild(g)
+    await group.set(dict(group_id=9, log_channel_id=19, api_key="mock"))
+    cog.group_roles[9] = {}
+    cog.role_refresh[9] = float("inf")
+    cog.process_roblox_log = AsyncMock()
+
+    def page(newest, oldest, cursor):
+        items = [
+            dict(created=f"2026-01-01T00:{i // 60:02}:{i % 60:02}Z", number=i)
+            for i in range(newest, oldest - 1, -1)
+        ]
+        response = Obj(
+            raise_for_status=Mock(),
+            json=AsyncMock(return_value=dict(data=items, nextPageCursor=cursor)),
+        )
+        request = MagicMock()
+        request.__aenter__.return_value = response
+        return request
+
+    cog.session = Mock()
+    cog.session.get.side_effect = [
+        page(120, 71, "a"),
+        page(70, 1, "b"),
+        page(231, 132, "c"),
+        page(131, 111, "d"),
+    ]
+    await cog.log_loop()
+    assert [
+        call.args[1]["number"] for call in cog.process_roblox_log.await_args_list
+    ] == list(range(21, 121))
+    cog.process_roblox_log.reset_mock()
+    await cog.log_loop()
+    assert [
+        call.args[1]["number"] for call in cog.process_roblox_log.await_args_list
+    ] == list(range(121, 232))
+    assert [
+        call.kwargs["params"].get("cursor") for call in cog.session.get.call_args_list
+    ] == [None, "a", None, "c"]

@@ -324,12 +324,13 @@ class DMUtils(commands.Cog):
         """Ticketmail delegates here so only one listener routes a DM."""
         had_session = message.author.id in self.active_conversations
         session_data = self.session_for(message.author.id)
+        if message.content.strip().lower() == "stop":
+            if not session_data:
+                return False
+            await self.user_stop.callback(self, await self.bot.get_context(message))
+            return True
         if had_session and not session_data:
             await message.channel.send("The staff session expired. Your message was not forwarded.")
-            return True
-        if message.content.strip().lower() == "stop":
-            if session_data:
-                await self.user_stop.callback(self, await self.bot.get_context(message))
             return True
         if not session_data:
             return False
