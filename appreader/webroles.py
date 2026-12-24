@@ -53,11 +53,16 @@ class RoleService:
         if not hmac.compare_digest(request.headers.get("Authorization", "").encode(),
                                    ("Bearer " + self.secret).encode()):
             raise web.HTTPUnauthorized()
-        data = await request.json()
+        try:
+            data = await request.json()
+        except (ValueError, UnicodeError) as exc:
+            raise web.HTTPBadRequest() from exc
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest()
         if data.get("guild") != str(self.guild_id):
             raise web.HTTPForbidden()
         uid = data.get("user", "")
-        if not isinstance(uid, str) or not uid.isdecimal() or not 15 <= len(uid) <= 20:
+        if not isinstance(uid, str) or not uid.isascii() or not uid.isdecimal() or not 15 <= len(uid) <= 20:
             raise web.HTTPBadRequest()
         guild = self.cog.bot.get_guild(self.guild_id)
         if not guild:
@@ -68,7 +73,7 @@ class RoleService:
             return web.json_response([])
         except discord.HTTPException as exc:
             raise web.HTTPServiceUnavailable() from exc
-        if member.bot or member.pending:
+        if member.id != int(uid) or member.bot or member.pending:
             return web.json_response([])
         departments = await self.cog.config.guild(guild).departments()
         ids = {r.id for r in member.roles if not r.is_default()}
