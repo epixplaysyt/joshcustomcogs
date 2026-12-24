@@ -106,6 +106,36 @@ class TestRanks(unittest.IsolatedAsyncioTestCase):
         self.member.guild_permissions.administrator=True
         self.assertFalse(await view.interaction_check(interaction))
 
+    async def test_interview_messages(self):
+        import time
+        import uuid
+        service = RoleService(self.cog)
+        service.guild_id = 123
+        service.secret = "test"
+        self.guild.name = "Studio"
+        self.member.send = AsyncMock()
+        self.member.id = 123456789012345678
+        data = dict(user=str(self.member.id), guild="123", id=str(uuid.uuid4()),
+                    start=int(time.time()*1000)+3600000, duration=30, kind="booked")
+        headers = {"Authorization": "Bearer test"}
+        app = web.Application()
+        app.router.add_post("/interviews", service.interview)
+        async with TestClient(TestServer(app)) as client:
+            self.assertEqual((await client.post("/interviews", json=data)).status, 401)
+            for _ in range(2):
+                result = await client.post("/interviews", json=data, headers=headers)
+                self.assertEqual(await result.json(), {"status":"sent"})
+            self.member.send.assert_awaited_once()
+            self.assertIn("confirmed", self.member.send.await_args.args[0])
+            data.update(id=str(uuid.uuid4()), kind="reminder")
+            await client.post("/interviews", json=data, headers=headers)
+            self.assertEqual(self.member.send.await_count, 2)
+            self.assertIn("reminder", self.member.send.await_args.args[0])
+            data.update(id=str(uuid.uuid4()), start=1)
+            result = await client.post("/interviews", json=data, headers=headers)
+            self.assertEqual(await result.json(), {"status":"unavailable"})
+            self.assertEqual(self.member.send.await_count, 2)
+
     async def test_service(self):
         service=RoleService(self.cog)
         service.secret="test"

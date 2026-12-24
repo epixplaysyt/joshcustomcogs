@@ -41,3 +41,9 @@ Example response
 The third possible rank is `deputy`. Nonmembers and users without a mapped role receive an empty list. Deny staff access on errors or invalid responses. Recheck ranks before staff operations. If Discord is unavailable, retry later.
 
 Run `python -m unittest discover -s tests -p test_appreader_webroles.py` in a RedBot environment to check the integration.
+
+## Interview messages
+
+The optional service accepts POST requests to `/interviews` with the same authentication and guild restriction. Route both `/roles` and `/interviews` through your private tunnel. Only the trusted backend should call this endpoint. Use the booking user's verified Discord ID.
+
+Include `user` and `guild` as strings, a unique `id` (UUID per message), `kind` (`booked` or `reminder`), `start` (Unix milliseconds) and `duration` (15, 30, 45, 60 or 90 minutes). The website schedules delivery. The cog sends a fixed message to the member with their local Discord time. The service returns a status of `sent` or `unavailable`. It remembers successful IDs in memory until the interview starts. Members must allow DMs.
