@@ -1,10 +1,10 @@
 # Optional department roles for websites
 
-Existing AppReader commands and CSV permissions stay the same. No listener starts unless the bot process has an APPREADER_SECRET. The optional service returns department names and ranks. It does not send applications, scores, contact details or the bot token.
+Website ranks are separate from CSV access. Existing readers still have their original CSV permissions. No listener starts unless the bot process has an APPREADER_SECRET. The optional service returns department names and ranks. It does not send applications, scores, contact details or the bot token.
 
 ## Select roles in Discord
 
-Use your bot prefix in place of `!`. These commands require server administrator or Red admin permissions.
+Use your bot prefix in place of `!`. Rank changes require a current guild member who is a Discord administrator, Red admin or bot owner. Red command checks also apply. Open menus recheck access at each selection.
 
 1. Use the existing `!setapprole "Game Design" @DesignReaders` command to set the reader role. Skip this step for departments that already have a reader role. Readers are **managers** on the website.
 2. Run `!appranks "Game Design"`. Select the **Chairperson** and **Deputy manager** roles from the two Discord menus. Each selection saves immediately. Clear a selection to remove the mapping.
@@ -12,7 +12,7 @@ Use your bot prefix in place of `!`. These commands require server administrator
 
 For a text command, use `!setapprank "Game Design" chairperson @DesignChairs` or `!setapprank "Game Design" deputy @DesignDeputies`. Omit the role to clear that mapping.
 
-Each department returns the highest matching rank in this order, chairperson, manager, deputy. Discord admin privileges alone do not grant website access. Only give the chairperson role to people who should see confidential application details.
+Each department returns the highest matching rank in this order, chairperson, manager, deputy. Discord admin privileges alone do not grant website access. Keep every mapped role out of self-service role menus. Restrict who can assign it, particularly the chairperson role. Anyone able to assign that role can grant access to private answers.
 
 ## Enable the local service
 
@@ -38,6 +38,6 @@ Example response
 [{"department":"game design","rank":"manager"},{"department":"art","rank":"chairperson"}]
 ```
 
-The third possible rank is `deputy`. Nonmembers and users without a mapped role receive an empty list. Deny staff access on errors or invalid responses. Use a short cache to limit Discord requests.
+The third possible rank is `deputy`. Nonmembers and users without a mapped role receive an empty list. Deny staff access on errors or invalid responses. Recheck ranks before staff operations. If Discord is unavailable, retry later.
 
 Run `python -m unittest discover -s tests -p test_appreader_webroles.py` in a RedBot environment to check the integration.
