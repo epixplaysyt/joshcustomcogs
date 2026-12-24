@@ -7,5 +7,5 @@
     "description": "Run a daily word game for each server.",
     "requirements": [],
     "disabled": false,
-    "end_user_data_statement": "Stores player IDs, attempts and completion times until daily processing or account deletion. Published results remain on Discord."
+    "end_user_data_statement": "Stores player IDs, attempts and completion times until daily processing or account deletion. Unpublished results expire after seven UTC days of retries. Published results remain on Discord."
 }

@@ -8,6 +8,8 @@ from redbot.core import commands, Config
 from discord.ext import tasks
 from datetime import datetime
 
+INITIAL_AUDIT_LIMIT = 100
+
 def parse_isodate(date_string):
     if not date_string:
         return None
@@ -167,6 +169,10 @@ class AuditLogger(commands.Cog):
                 delivered = set(await config.last_log_keys())
                 new_logs = []
                 cursor = None
+                # Bound startup alerts by entry count even if Roblox returns short pages.
+                # Once we have a checkpoint, fetch every page back to that timestamp.
+                remaining = INITIAL_AUDIT_LIMIT if last_log_time is None else None
+                seen_cursors = set()
                 while True:
                     params = {"limit": 100, "sortOrder": "Desc"}
                     if cursor:
@@ -175,7 +181,11 @@ class AuditLogger(commands.Cog):
                         resp.raise_for_status()
                         data = await resp.json()
                     reached_previous = False
-                    for item in data.get("data", []):
+                    entries = data.get("data", [])
+                    if remaining is not None:
+                        entries = entries[:remaining]
+                        remaining -= len(entries)
+                    for item in entries:
                         created_at = parse_isodate(item.get("created"))
                         if not created_at:
                             continue
@@ -186,8 +196,11 @@ class AuditLogger(commands.Cog):
                         if created_at != last_log_time or key not in delivered:
                             new_logs.append((created_at, key, item))
                     next_cursor = data.get("nextPageCursor")
-                    if not last_log_time or reached_previous or not next_cursor or next_cursor == cursor:
+                    if remaining == 0 or reached_previous or not next_cursor:
                         break
+                    if next_cursor in seen_cursors:
+                        raise ValueError("Roblox returned a repeated cursor. Keeping the previous audit checkpoint.")
+                    seen_cursors.add(next_cursor)
                     cursor = next_cursor
 
                 if not new_logs:
@@ -288,7 +301,10 @@ class AuditLogger(commands.Cog):
         await self.config.guild(ctx.guild).last_log_keys.clear()
         self.group_roles.pop(group_id, None)
         
-        await ctx.send(f"✅ Group ID set to `{group_id}` and logging to {channel.mention}.")
+        await ctx.send(
+            f"✅ Group ID set to `{group_id}` and logging to {channel.mention}. "
+            f"Initial sync checks the latest {INITIAL_AUDIT_LIMIT} entries. Later polls check all new entries."
+        )
 
     @rblxaudit.command(name="setkey")
     @commands.is_owner()

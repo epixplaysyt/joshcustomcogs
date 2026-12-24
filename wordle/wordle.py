@@ -7,6 +7,9 @@ import discord
 from discord.ext import tasks
 from redbot.core import commands, Config
 
+RESULT_RETENTION_DAYS = 7
+log = logging.getLogger(__name__)
+
 class SetWordOverrideView(discord.ui.View):
     def __init__(self, cog, ctx, word, validate):
         super().__init__(timeout=60)
@@ -94,6 +97,7 @@ class TransportWordle(commands.Cog):
             "word_date": "",
             "validate_word": True,
             "games": {},
+            "result_pages": {},
             "revision": 0
         }
         default_user = {
@@ -144,22 +148,29 @@ class TransportWordle(commands.Cog):
     @tasks.loop(minutes=30)
     async def daily_check(self):
         today = self.get_today_string()
+        oldest = (datetime.date.fromisoformat(today) - datetime.timedelta(days=RESULT_RETENTION_DAYS)).isoformat()
         for guild in self.bot.guilds:
             if await self.bot.cog_disabled_in_guild(self, guild):
                 continue
             group = self.config.guild(guild)
-            channel = guild.get_channel(await group.results_channel_id())
-            for date, games in (await group.games()).items():
+            channel_id = await group.results_channel_id()
+            channel = guild.get_channel(channel_id) if channel_id else None
+            for date, games in sorted((await group.games()).items()):
                 if date >= today:
                     continue
-                try:
-                    if channel:
+                if date < oldest:
+                    log.warning("Expired unpublished Wordle results for guild %s on %s", guild.id, date)
+                else:
+                    if channel is None:
+                        continue
+                    try:
                         await self._publish_day(guild, channel, date, games)
-                except discord.HTTPException:
-                    logging.getLogger(__name__).exception("Wordle results failed for %s", guild.id)
-                    continue
+                    except (discord.HTTPException, aiohttp.ClientError, TimeoutError):
+                        log.exception("Wordle results failed for guild %s on %s", guild.id, date)
+                        continue
                 async with group.games() as saved:
                     saved.pop(date, None)
+                await group.result_pages.clear_raw(date)
 
     async def _publish_day(self, guild, channel, date, games):
         winners = []
@@ -177,10 +188,15 @@ class TransportWordle(commands.Cog):
             f"{rank}. **{name}** — {count}/6 ({elapsed // 60}m {elapsed % 60}s)"
             for rank, (count, elapsed, name) in enumerate(sorted(winners), 1)
         ]
+        # A failure on a later page must not repost earlier pages every 30 minutes.
+        progress = self.config.guild(guild).result_pages
+        sent = await progress.get_raw(date, default={})
         for label, rows in (("Leaderboard", lines), ("Unfinished", unfinished)):
-            for page in pagify("\n".join(rows), page_length=4000):
-                if page:
-                    await channel.send(embed=discord.Embed(title=f"Transport Wordle {label} — {date}", description=page))
+            for index, page in enumerate(pagify("\n".join(rows), page_length=4000)):
+                if not page or index < sent.get(label, 0):
+                    continue
+                await channel.send(embed=discord.Embed(title=f"Transport Wordle {label} — {date}", description=page))
+                await progress.set_raw(date, label, value=index + 1)
 
     @daily_check.before_loop
     async def before_daily_check(self):
