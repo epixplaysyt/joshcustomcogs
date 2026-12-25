@@ -1,3 +1,4 @@
+from .webroles import RoleService
 import csv
 import uuid
 import io
@@ -57,7 +58,7 @@ class SearchModal(discord.ui.Modal, title='Search Candidate'):
         self.view = view
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not await self.view.interaction_check(interaction):
+        if self.view.is_finished() or not await self.view.interaction_check(interaction):
             return
         query = self.search_input.value.lower()
         for idx, app in enumerate(self.view.applications):
@@ -83,7 +84,7 @@ class AppReaderView(discord.ui.View):
         self.update_buttons_and_components()
 
     async def interaction_check(self, interaction):
-        if interaction.user.id != self.ctx.author.id:
+        if self.is_finished() or interaction.user.id != self.ctx.author.id:
             return False
         try:
             await self.cog._verify_dept_role(self.ctx, self.department)
@@ -308,9 +309,61 @@ class AppReaderView(discord.ui.View):
         return embed
 
 
+class RankPicker(discord.ui.View):
+    def __init__(self, cog, ctx, department, data):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.ctx = ctx
+        self.department = department
+        for rank, label in (("chairperson", "Chairperson"), ("deputy", "Deputy manager")):
+            role_id = data.get("web_ranks", {}).get(rank)
+            current = ctx.guild.get_role(role_id) if role_id else None
+            picker = discord.ui.RoleSelect(
+                default_values=[current] if current else [],
+                placeholder=f"{label}: {current.name if current else 'Unassigned'}",
+                min_values=0,
+                max_values=1,
+            )
+
+            async def select(interaction, field=rank, title=label, menu=picker):
+                # Use this interaction's selection, never mutable state on a shared view.
+                values = interaction.data.get("values")
+                if not isinstance(values, list) or len(values) > 1:
+                    return await interaction.response.send_message("Invalid selection.", ephemeral=True)
+                role = None
+                if values:
+                    raw = values[0]
+                    if isinstance(raw, str) and raw.isascii() and raw.isdecimal() and len(raw) <= 20:
+                        role = self.ctx.guild.get_role(int(raw))
+                    if role is None:
+                        return await interaction.response.send_message("Role unavailable.", ephemeral=True)
+                result = await self.cog.save_rank(self.ctx.guild, self.department, field, role)
+                if result is None:
+                    menu.placeholder = f"{title}: {role.name if role else 'Unassigned'}"
+                    menu.default_values = [role] if role else []
+                    await interaction.response.edit_message(view=self)
+                else:
+                    await interaction.response.send_message(result, ephemeral=True)
+
+            picker.callback = select
+            self.add_item(picker)
+
+    async def interaction_check(self, interaction):
+        if not self.is_finished() and interaction.guild_id == self.ctx.guild.id and interaction.user.id == self.ctx.author.id:
+            try:
+                await self.cog.require_rank_admin(self.ctx)
+                if await self.ctx.command.can_run(self.ctx, check_all_parents=True):
+                    return True
+            except commands.CommandError:
+                pass
+        await interaction.response.send_message("Run the command as an admin to change roles.", ephemeral=True)
+        return False
+
+
 class ScoreMailer(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.web_roles = RoleService(self)
         self.config = Config.get_conf(self, identifier=823479234823, force_registration=True)
         self.config.register_guild(
             departments={}, 
@@ -319,13 +372,71 @@ class ScoreMailer(commands.Cog):
             custom_fail_message="Unfortunately, your application was not successful this time. Thank you for your interest."
         )
 
-    async def _verify_dept_role(self, ctx, department: str):
-        member = ctx.guild.get_member(ctx.author.id)
-        if not member or await self.bot.cog_disabled_in_guild(self, ctx.guild):
+    async def cog_load(self):
+        await self.web_roles.start()
+
+    async def cog_unload(self):
+        await self.web_roles.stop()
+
+    async def current_member(self, ctx):
+        if not ctx.guild or await self.bot.cog_disabled_in_guild(self, ctx.guild):
             raise commands.UserFeedbackCheckFailure("Reader access is unavailable.")
-        if await ctx.bot.is_owner(member):
-            return True
-        if member.guild_permissions.administrator:
+        try:
+            member = await ctx.guild.fetch_member(ctx.author.id)
+        except discord.HTTPException as exc:
+            raise commands.UserFeedbackCheckFailure("Cannot verify server membership.") from exc
+        if member.bot or member.pending:
+            raise commands.UserFeedbackCheckFailure("Server membership required.")
+        return member
+
+    async def require_rank_admin(self, ctx):
+        # A command allowlist alone must not grant control of website ranks.
+        member = await self.current_member(ctx)
+        if not (member.guild_permissions.administrator or await self.bot.is_admin(member)
+                or await self.bot.is_owner(member)):
+            raise commands.UserFeedbackCheckFailure("Administrator access required.")
+
+    @commands.command()
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def setapprank(self, ctx, department: str, rank: str, role: discord.Role = None):
+        """Map chairperson or deputy to a Discord role. Omit role to disable."""
+        await self.require_rank_admin(ctx)
+        rank = rank.lower()
+        if rank not in ("chairperson", "deputy"):
+            return await ctx.send("Choose chairperson or deputy. Use setapprole for manager.")
+        error = await self.save_rank(ctx.guild, department, rank, role)
+        await ctx.send(error or "Website rank updated.")
+
+    async def save_rank(self, guild, department, rank, role):
+        if role and (role.is_default() or role.guild.id != guild.id):
+            return "Choose a staff role from this server."
+        async with self.config.guild(guild).departments() as depts:
+            dept = depts.get(department.lower())
+            if dept is None:
+                return "Set up this department with setapprole first."
+            dept.setdefault("web_ranks", {})[rank] = role.id if role else None
+
+    @commands.command()
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def appranks(self, ctx, department: str):
+        """Select chairperson and deputy manager roles for this department."""
+        await self.require_rank_admin(ctx)
+        data = (await self.config.guild(ctx.guild).departments()).get(department.lower())
+        if not data:
+            return await ctx.send("Set up this department with setapprole first.")
+        manager = ctx.guild.get_role(data["role_id"])
+        await ctx.send(
+            f"**{department}**\nManager: {manager.mention if manager else 'Unassigned'} (setapprole)\n"
+            "Choose a role to save it. Clear a selection to remove it.",
+            view=RankPicker(self, ctx, department, data),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _verify_dept_role(self, ctx, department: str):
+        member = await self.current_member(ctx)
+        if await self.bot.is_owner(member) or member.guild_permissions.administrator:
             return True
             
         depts = await self.config.guild(ctx.guild).departments()
@@ -335,7 +446,7 @@ class ScoreMailer(commands.Cog):
             raise commands.UserFeedbackCheckFailure(f"Department `{department}` has not been set up yet. An admin must run `setapprole` first.")
             
         role_id = dept_data.get("role_id")
-        if role_id and member.get_role(role_id):
+        if role_id and role_id != ctx.guild.id and member.get_role(role_id):
             return True
             
         raise commands.UserFeedbackCheckFailure(f"You do not have the required role to access the `{department}` department.")
@@ -344,6 +455,9 @@ class ScoreMailer(commands.Cog):
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
     async def setapprole(self, ctx, department: str, role: discord.Role):
+        await self.require_rank_admin(ctx)
+        if role.is_default() or role.guild.id != ctx.guild.id:
+            return await ctx.send("Choose a staff role from this server.")
         dept_key = department.lower()
         async with self.config.guild(ctx.guild).departments() as depts:
             if dept_key not in depts:
@@ -504,6 +618,7 @@ class ScoreMailer(commands.Cog):
             return await ctx.send("No valid applications found in the CSV.")
 
         dept_key = department.lower()
+        await self._verify_dept_role(ctx, department)
         async with self.config.guild(ctx.guild).departments() as depts:
             if dept_key not in depts:
                 return await ctx.send(f"Department `{department}` is not set up.")
@@ -623,7 +738,7 @@ class ScoreMailer(commands.Cog):
             else:
                 status = "❌ `Not found in server`"
                 
-            lines.append(f"**{i}.** {username} — **{votes}** vote(s) | {status}")
+            lines.append(f"**{i}.** {username} · **{votes}** vote(s) | {status}")
             
         text = "\n".join(lines)
         for page in pagify(text):
