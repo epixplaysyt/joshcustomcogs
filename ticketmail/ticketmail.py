@@ -1,4 +1,5 @@
 import asyncio
+import re
 from contextlib import suppress
 import discord
 from redbot.core import commands, Config
@@ -37,6 +38,7 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             main_guild_id=None,
             immune_roles=[],
             blocked_users=[],
+            blacklist_details={},
             ticket_counter=1000,
             departments={"general": {"role_id": None, "emoji": None, "embed": {}}},
             support_hours={"start": None, "end": None},
@@ -405,7 +407,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             active_channel_id = await self.config.user(user).active_channel_id()
             if active_channel_id:
                 ticket_channel = self.bot.get_channel(active_channel_id)
-                if ticket_channel and not await self.bot.cog_disabled_in_guild(self, ticket_channel.guild):
+                if (ticket_channel and not await self.bot.cog_disabled_in_guild(self, ticket_channel.guild)
+                        and not await self._blocked(ticket_channel.guild, user.id)):
                     await ticket_channel.typing()
 
     @commands.Cog.listener()
@@ -459,6 +462,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
     async def _open_ticket(self, guild, users, department, *, group=False, content="", received=None):
         async with self._open_lock:
             if guild.id != await self.config.default_guild_id() or await self.bot.cog_disabled_in_guild(self, guild):
+                return None
+            blocked = await self.config.guild(guild).blocked_users()
+            if any(user.id in blocked for user in users):
                 return None
             for user in users:
                 active = await self.config.user(user).active_channel_id()
@@ -690,6 +696,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         return channel
 
     async def _user_initiated_close(self, user: discord.User, channel: discord.TextChannel):
+        if await self._blocked(channel.guild, user.id):
+            return False
         owner_ids = await self.config.channel(channel).owner_ids()
         legacy_id = await self.config.channel(channel).owner_id()
         target_ids = owner_ids if owner_ids else ([legacy_id] if legacy_id else [])
@@ -1135,6 +1143,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             staff_dm = self.bot.get_cog("DMUtils")
             if staff_dm and await staff_dm.route_dm(message, ticket_active=bool(channel)):
                 return
+            staff_id = await self.config.default_guild_id()
+            if staff_id and message.author.id in await self.config.guild_from_id(staff_id).blocked_users():
+                return
             reference = reply_message_id(message)
             if reference:
                 link = await self._dm_link(message.channel.id, reference).all()
@@ -1150,9 +1161,6 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     return
                 if channel.id in self._closing:
                     self._changed.add(channel.id)
-                blocked_users = await self.config.guild(guild).blocked_users()
-                if message.author.id in blocked_users:
-                    return
 
                 lower_msg = message.content.lower().strip()
                 if lower_msg in ("close", "!close", "end", "!end"):
@@ -1178,7 +1186,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                 main_guild = await self._get_main_guild(guild)
                 member = main_guild.get_member(message.author.id) or guild.get_member(message.author.id)
                 role_name = member.top_role.name if member else "User"
-                await self._relay_user_message(channel, message, role_name, now)
+                if not await self._relay_user_message(channel, message, role_name, now):
+                    return
 
                 pings = [m.mention for m in message.mentions]
                 if pings:
@@ -1198,9 +1207,6 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                     return
 
                 main_guild = await self._get_main_guild(guild)
-                blocked_users = await self.config.guild(guild).blocked_users()
-                if message.author.id in blocked_users:
-                    return
 
                 member = (main_guild.get_member(message.author.id) if main_guild else None) or guild.get_member(message.author.id)
                 if member:
@@ -1221,7 +1227,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
                         )
                         if channel:
                             role_name = member.top_role.name if member else "User"
-                            await self._relay_user_message(channel, message, role_name, now)
+                            if not await self._relay_user_message(channel, message, role_name, now):
+                                return
 
                             pings = [m.mention for m in message.mentions]
                             if pings:
@@ -1315,6 +1322,80 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
 
     ticket_group = app_commands.Group(name="modmail", description="Commands for managing modmail tickets", guild_only=True, default_permissions=discord.Permissions(view_channel=True))
 
+    blacklist_group = app_commands.Group(
+        name="blacklist", description="Manage who can contact Ticketmail", parent=ticket_group
+    )
+
+    async def _blocked(self, guild, user_id):
+        return user_id in await self.config.guild(guild).blocked_users()
+
+    async def _blacklist_entry(self, interaction, target, action, reason=None):
+        if not await self._check_staff_interaction(interaction):
+            return
+        match = re.fullmatch(r"(?:<@!?([0-9]{15,20})>|([0-9]{15,20}))", target.strip())
+        uid = int(match[1] or match[2]) if match else 0
+        if not 0 < uid < 2**64:
+            return await interaction.response.send_message("Provide a Discord user ID or mention.", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        group = self.config.guild(interaction.guild)
+        async with self._open_lock, self._relay_lock:
+            if interaction.guild.id != await self.config.default_guild_id():
+                return await interaction.followup.send("The staff server changed.", ephemeral=True)
+            blocked = await group.blocked_users()
+            if action == "add" and uid not in blocked:
+                async with group.blacklist_details() as details:
+                    details[str(uid)] = dict(staff=interaction.user.id, time=int(discord.utils.utcnow().timestamp()),
+                                              reason=(reason or "").strip())
+                await group.blocked_users.set([*blocked, uid])
+                result = f"Blacklisted <@{uid}>. Existing tickets stay open for staff."
+            elif action == "remove" and uid in blocked:
+                await group.blocked_users.set([item for item in blocked if item != uid])
+                async with group.blacklist_details() as details:
+                    details.pop(str(uid), None)
+                result = f"Removed <@{uid}> from the ticket blacklist."
+            elif uid in blocked:
+                result = f"<@{uid}> is already blacklisted."
+                entry = (await group.blacklist_details()).get(str(uid))
+                if entry:
+                    result += f" Added by <@{entry['staff']}> <t:{entry['time']}:R>."
+                    if entry["reason"]:
+                        result += "\n" + discord.utils.escape_markdown(entry["reason"])
+            else:
+                result = f"<@{uid}> is not blacklisted."
+        await interaction.followup.send(result, ephemeral=True, allowed_mentions=NO_MENTIONS)
+
+    @blacklist_group.command(name="add", description="Block incoming tickets and replies from a user.")
+    @app_commands.describe(user="Discord user ID or mention", reason="Optional staff-only reason")
+    async def blacklist_add(self, interaction: discord.Interaction, user: str,
+                            reason: app_commands.Range[str, 1, 500] = None):
+        await self._blacklist_entry(interaction, user, "add", reason)
+
+    @blacklist_group.command(name="remove", description="Restore a user's access to Ticketmail.")
+    @app_commands.describe(user="Discord user ID or mention")
+    async def blacklist_remove(self, interaction: discord.Interaction, user: str):
+        await self._blacklist_entry(interaction, user, "remove")
+
+    @blacklist_group.command(name="check", description="Check whether a user is blocked and see the staff reason.")
+    @app_commands.describe(user="Discord user ID or mention")
+    async def blacklist_check(self, interaction: discord.Interaction, user: str):
+        await self._blacklist_entry(interaction, user, "check")
+
+    @blacklist_group.command(name="list", description="List blacklisted Ticketmail users, 20 per page.")
+    async def blacklist_list(self, interaction: discord.Interaction, page: app_commands.Range[int, 1] = 1):
+        if not await self._check_staff_interaction(interaction):
+            return
+        blocked = await self.config.guild(interaction.guild).blocked_users()
+        pages = (len(blocked) + 19) // 20
+        if not blocked:
+            result = "The ticket blacklist is empty."
+        elif page > pages:
+            result = f"Choose a page between 1 and {pages}."
+        else:
+            rows = [f"<@{uid}> (`{uid}`)" for uid in blocked[(page - 1) * 20:page * 20]]
+            result = f"**Ticket blacklist · {len(blocked)} users · Page {page}/{pages}**\n" + "\n".join(rows)
+        await interaction.response.send_message(result, ephemeral=True, allowed_mentions=NO_MENTIONS)
+
     @ticket_group.command(name="open", description="Open a ticket for a specific user.")
     @app_commands.default_permissions(manage_messages=True)
     async def ticket_open(self, interaction: discord.Interaction, user: discord.User):
@@ -1327,6 +1408,8 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
         if not guild:
             guild = interaction.guild
 
+        if await self._blocked(guild, user.id):
+            return await interaction.followup.send("This user is blacklisted.", ephemeral=True)
         active_channel_id = await self.config.user(user).active_channel_id()
         if active_channel_id and guild.get_channel(active_channel_id):
             return await interaction.followup.send(f"❌ This user already has an open ticket: <#{active_channel_id}>", ephemeral=True)
@@ -1350,6 +1433,9 @@ class Modmail(ClaimsMixin, RelayMixin, commands.Cog):
             guild = interaction.guild
 
         ids = user_ids.split()
+        blocked = await self.config.guild(guild).blocked_users()
+        if any(uid.isascii() and uid.isdigit() and int(uid) in blocked for uid in ids):
+            return await interaction.followup.send("A blacklisted user cannot join a new group ticket.", ephemeral=True)
         users = []
         for i in ids:
             try:

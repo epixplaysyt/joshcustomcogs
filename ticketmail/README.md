@@ -15,6 +15,20 @@ Replying and claiming require the ticket department role in the staff server or 
 
 Restricted replies apply to slash replies, prefix replies, snippets and outgoing reactions. Confirmation buttons recheck the assignment before sending. Internal staff notes remain available. Administrators must use the bypass command before replying to a restricted ticket; merely holding Administrator does not automatically join the assignment. Staff operations retain runtime permission checks, while replies, claims and invitations use department-role/Administrator checks. Removing the department role also removes reply access, even from an existing assignee.
 
+Ticket blacklist
+----------------
+
+Run these commands in the configured staff server with **Manage Messages** or as the bot owner. Responses are private. Enter a Discord user ID or mention, including an ID for someone outside the staff server.
+
+| Command | Action |
+| --- | --- |
+| /modmail blacklist add | Block a user indefinitely. An optional reason is visible only to authorized staff. |
+| /modmail blacklist check | Look up a user and see who blocked them, when and why. |
+| /modmail blacklist list | Show 20 blocked users at a time. Use the optional page number to see more. |
+| /modmail blacklist remove | Restore ticket access and delete the stored blacklist entry. |
+
+Blocks apply to the current staff server and survive restarts. Ticketmail silently ignores incoming messages, typing and new reactions from blocked users. They cannot open a ticket or be included in a new group ticket. Existing tickets stay open for staff replies and archival. Other participants can continue using group tickets. DMUtils sessions are independent.
+
 Transcripts
 -----------
 

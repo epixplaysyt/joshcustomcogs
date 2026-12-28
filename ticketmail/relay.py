@@ -103,9 +103,13 @@ class RelayMixin:
             return None
 
     async def _relay_user_message(self, channel, message, role_name, now):
+        if await self._blocked(channel.guild, message.author.id):
+            return False
         if channel.id in self._closing:
             self._changed.add(channel.id)
         async with self.config.channel(channel).ticket_id.get_lock(), self._relay_lock:
+            if await self._blocked(channel.guild, message.author.id):
+                return False
             if message.author.id not in await self._ticket_users(channel):
                 await message.channel.send("This ticket closed during delivery. Send your message again to open a ticket.")
                 return
@@ -125,6 +129,7 @@ class RelayMixin:
                 sender_id=message.author.id,
             )
             await self._start_response_wait(channel, message.author.id, getattr(message, "created_at", now))
+            return True
 
     async def _relay_deleted_message(self, guild_id, channel_id, message_id):
         async with self._relay_lock:
@@ -205,6 +210,8 @@ class RelayMixin:
                 return
             members = await self._ticket_users(channel)
             if payload.guild_id is None:
+                if added and await self._blocked(channel.guild, payload.user_id):
+                    return
                 if record["dms"].get(str(payload.user_id)) != [payload.channel_id, payload.message_id]:
                     return
                 if added and payload.user_id not in members:

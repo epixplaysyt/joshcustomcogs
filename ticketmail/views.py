@@ -171,7 +171,8 @@ class TicketConfirmationView(discord.ui.View):
                 ticket_id = await self.cog.config.channel(channel).ticket_id() or "UNKNOWN"
                 import datetime
                 now = datetime.datetime.now(datetime.timezone.utc)
-                await self.cog._relay_user_message(channel, self.initial_message, role_name, now)
+                if not await self.cog._relay_user_message(channel, self.initial_message, role_name, now):
+                    return await interaction.message.edit(content="Unable to deliver this message.", view=None)
 
                 pings = [m.mention for m in self.initial_message.mentions]
                 if pings:
