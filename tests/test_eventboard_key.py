@@ -54,3 +54,44 @@ async def test_legacy_token_import(make_cog):
     await cog.eventset_token.callback(cog, ctx)
     assert await group.api_token() == "old-key"
     cog.bot.remove_shared_api_tokens.assert_awaited_once_with(f"orbit_{server.id}", "token")
+
+
+@pytest.mark.parametrize("board", [True, False])
+async def test_orbit_request_format(make_cog, board):
+    cog = make_cog("eventboard.eventboard")
+    origin = "https://instance.planetaryapp.cloud"
+    route = origin + "/api/public/v1/workspace/123/sessions/upcoming"
+    url = route + "?limit=50&page=1&category=event"
+    key = "ab" * 16 if board else "orbit_example"
+    endpoint, headers, _ = cog._request(dict(api_url=url, approved_origin=origin, api_token=key))
+    assert endpoint == (route + "?category=event" if board else url)
+    assert headers == {"Authorization": key if board else "Bearer " + key}
+
+
+@pytest.mark.parametrize("status", [301, 401, 403, 404, 429, 500, 200])
+async def test_orbit_debug_safe_errors(make_cog, monkeypatch, status):
+    from unittest.mock import MagicMock
+
+    cog = make_cog("eventboard.eventboard")
+    ctx = SimpleNamespace(guild=guild(), send=AsyncMock())
+    origin = "https://instance.planetaryapp.cloud"
+    route = origin + "/api/public/v1/workspace/123/sessions/upcoming"
+    key = "ab" * 16
+    await cog.config.guild(ctx.guild).set(dict(
+        api_url=route + "?limit=50&page=1", approved_origin=origin, api_token=key
+    ))
+
+    async def chunks(size):
+        yield b"<html>private dashboard</html>"
+
+    response = SimpleNamespace(status=status, content=SimpleNamespace(iter_chunked=chunks))
+    session = MagicMock()
+    session.get.return_value.__aenter__.return_value = response
+    client = MagicMock()
+    client.return_value.__aenter__.return_value = session
+    monkeypatch.setattr("eventboard.eventboard.aiohttp.ClientSession", client)
+    await cog.eventset_debug.callback(cog, ctx)
+    session.get.assert_called_once_with(route, headers={"Authorization": key}, timeout=10, allow_redirects=False)
+    message = ctx.send.await_args.args[0]
+    assert (str(status) if status != 200 else "invalid JSON") in message
+    assert key not in message and origin not in message and "private dashboard" not in message

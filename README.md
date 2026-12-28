@@ -21,6 +21,15 @@ Back up Red's data before upgrading. Replace `[p]` with the bot's prefix. Run cr
 
 Red's bundled Mod and Warnings overlap AdvancedMod commands including `ban`, `kick`, `warn`, `warnings` and `unwarn`. Audio overlaps DMUtils commands `stop` and `search`. Avoid loading overlapping command providers together.
 
+## Orbit connection checks
+
+Use the HTTPS endpoint on your Orbit instance ending in `/api/public/v1/workspace/<numeric_group_id>/sessions/upcoming`. Both key types use the same private `[p]eventset key` form. Paste only the key.
+
+- Workspace API keys starting with `orbit_` use bearer authentication and keep the configured query parameters.
+- The 32-character hexadecimal key supplied by Orbit's board integration uses the raw Authorization header on this route. Orbit only permits the category filter for board requests. EventBoard drops other query parameters, including pagination, when using a board key.
+
+Run `[p]eventset debug` to check the connection without updating Discord. HTTP 401 or 403 means you should verify the key belongs to that workspace. A successful response with zero events means the API responded but the returned sessions contained no event categories. Orbit's default upcoming window is 24 hours. Run `[p]eventset refresh` to update the board.
+
 ## Data and recovery
 
 Each cog's `info.json` describes its stored data. Use Red's deletion process for linked applications, votes, quota records, DMUtils receipts, game data and reporter identifiers. Legacy applications without IDs need manual review. Active ticket routing and event ownership remain available for cleanup. Moderation records, evidence, appeals and payout records remain for staff review and reconciliation. Set retention separately for Discord messages, uploaded CSVs, ClickUp and backups.
