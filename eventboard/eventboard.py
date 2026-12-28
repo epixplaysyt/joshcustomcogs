@@ -10,6 +10,51 @@ from datetime import datetime, timezone, timedelta
 
 log = logging.getLogger("red.eventboard")
 
+
+class OrbitKeyModal(discord.ui.Modal, title="EventBoard API key"):
+    api_key = discord.ui.TextInput(label="Orbit API key", placeholder="Paste your API key here")
+
+    def __init__(self, setup):
+        super().__init__(timeout=300)
+        self.setup = setup
+
+    async def on_submit(self, interaction):
+        if not await self.setup.interaction_check(interaction):
+            return
+        key = self.api_key.value.strip()
+        if not key or any(char.isspace() for char in key):
+            return await interaction.response.send_message("Enter just the API key.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        group = self.setup.cog.config.guild(interaction.guild)
+        async with group.message_id.get_lock():
+            if self.setup.is_finished() or await group.approved_origin() != self.setup.origin:
+                return await interaction.followup.send("Setup expired or the endpoint changed. Run eventset key again.", ephemeral=True)
+            # Keep the existing config field so previously saved keys still work.
+            await group.api_token.set(key)
+            self.setup.stop()
+        await interaction.followup.send("Orbit API key saved.", ephemeral=True)
+
+
+class OrbitKeyView(discord.ui.View):
+    def __init__(self, cog, ctx, origin):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.owner_id = ctx.author.id
+        self.guild_id = ctx.guild.id
+        self.origin = origin
+
+    async def interaction_check(self, interaction):
+        if (interaction.guild_id == self.guild_id and interaction.user.id == self.owner_id
+                and await self.cog.bot.is_owner(interaction.user)):
+            return True
+        await interaction.response.send_message("Only the owner who started setup can enter the key.", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="Enter API key", style=discord.ButtonStyle.primary)
+    async def enter_key(self, interaction, button):
+        await interaction.response.send_modal(OrbitKeyModal(self))
+
+
 class EventBoard(commands.Cog):
     """Fetches upcoming events from Orbit (Planetary App) and maintains an event board embed."""
 
@@ -282,21 +327,29 @@ class EventBoard(commands.Cog):
             data.update(api_url=url, approved_origin=origin)
         await ctx.send(f"Approved Orbit endpoint on {origin}.")
 
-    @eventset.command(name="token")
+    @eventset.command(name="key", aliases=["apikey", "token"])
+    @commands.guild_only()
     @commands.is_owner()
     async def eventset_token(self, ctx):
-        """Import a privately saved Red API token for this origin."""
+        """Open a private form for your Orbit API key. Run without arguments."""
         group = self.config.guild(ctx.guild)
         async with group.message_id.get_lock():
-            if not await group.approved_origin():
+            origin = await group.approved_origin()
+            if not origin:
                 return await ctx.send("Approve the URL first.")
-            service = f"orbit_{ctx.guild.id}"
-            tokens = await self.bot.get_shared_api_tokens(service)
-            if not tokens.get("token"):
-                return await ctx.send(f"In DM use [p]set api {service} token YOUR_TOKEN then rerun this command.")
-            await group.api_token.set(tokens["token"])
-            await self.bot.remove_shared_api_tokens(service, "token")
-        await ctx.send("Orbit token imported.")
+            # Preserve the previous two-step import for owners with a staged key.
+            if ctx.invoked_with == "token":
+                service = f"orbit_{ctx.guild.id}"
+                tokens = await self.bot.get_shared_api_tokens(service)
+                field = next((name for name in ("api_key", "token") if tokens.get(name)), None)
+                if field:
+                    await group.api_token.set(tokens[field])
+                    await self.bot.remove_shared_api_tokens(service, field)
+                    return await ctx.send("Orbit API key imported.")
+        await ctx.send(
+            f"Enter the API key for `{origin}` in the private form. The button expires in five minutes.",
+            view=OrbitKeyView(self, ctx, origin), delete_after=300,
+        )
 
     @eventset.command(name="color")
     async def eventset_color(self, ctx, color: discord.Color):
