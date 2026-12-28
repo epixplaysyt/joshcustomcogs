@@ -2,7 +2,7 @@
     "author": ["josh"],
     "description": "A single-server Modmail ticket system featuring HTML transcripts, anonymous logging badges, department routing, and role-immunity defenses.",
     "disabled": false,
-    "end_user_data_statement": "Stores participant and staff IDs, access grants, routing, relay and schedule data for open tickets. Ticket counts and last contact time remain until deletion. Transcripts and staff logs are retained in Discord.",
+    "end_user_data_statement": "Stores participant and staff IDs, access grants, routing, relay and schedule data for open tickets. Blacklist entries retain the user ID, staff ID, timestamp and optional reason until removal. Ticket counts and last contact time remain until deletion. Transcripts and staff logs are retained in Discord.",
     "hidden": false,
     "install_msg": "Modmail loaded successfully. Make sure to set your log channel using `[prefix]modmailset logchannel` and map your categories using `[prefix]modmailset department set` before opening tickets. Sync slash commands using `[prefix]tree sync`.",
     "name": "Modmail",
