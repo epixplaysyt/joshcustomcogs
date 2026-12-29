@@ -25,6 +25,9 @@ async def test_all_extensions_load_in_red(make_cog, monkeypatch, tmp_path):
         for module in COGS:
             await bot.load_extension(importlib.util.find_spec(module.split('.')[0]))
         assert len(bot.cogs) == len(COGS)
+        assert bot.get_cog("OrbitLink") is not None
+        assert bot.get_command("orbitlink notices") is not None
+        assert bot.get_command("orbitlink refresh") is bot.get_command("eventset refresh")
         assert await modlog.get_casetype("timeout")
         assert await modlog.get_casetype("warning_removed")
         assert 'modmail' in bot.tree._disabled_global_commands
@@ -38,7 +41,7 @@ async def test_all_extensions_load_in_red(make_cog, monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_event_schedule_fits_discord_limits(make_cog, monkeypatch):
-    cog = make_cog('eventboard.eventboard')
+    cog = make_cog('orbitlink.orbitlink')
     events = [dict(name='An ordinary event', date='2030-01-01T12:00:00Z', type=dict(category='events', description='A community event with enough description to fill a realistic schedule.')) for _ in range(8)]
     class Response:
         status = 200
@@ -54,7 +57,7 @@ async def test_event_schedule_fits_discord_limits(make_cog, monkeypatch):
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
         def get(self, *args, **kwargs): return Response()
-    monkeypatch.setattr(importlib.import_module('eventboard.eventboard').aiohttp, 'ClientSession', Session)
+    monkeypatch.setattr(importlib.import_module('orbitlink.orbitlink').aiohttp, 'ClientSession', Session)
     g = guild()
     channel = SimpleNamespace(permissions_for=lambda m: discord.Permissions.all(), send=AsyncMock(return_value=SimpleNamespace(id=2)))
     g.get_channel.return_value = channel

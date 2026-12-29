@@ -10,7 +10,7 @@ pytestmark = pytest.mark.asyncio
 
 @pytest.mark.parametrize("change", ["none", "origin", "owner", "expired"])
 async def test_single_key_setup(make_cog, change):
-    cog = make_cog("eventboard.eventboard")
+    cog = make_cog("orbitlink.orbitlink")
     server = guild()
     group = cog.config.guild(server)
     await group.approved_origin.set("https://events.example")
@@ -44,7 +44,7 @@ async def test_single_key_setup(make_cog, change):
 
 
 async def test_legacy_token_import(make_cog):
-    cog = make_cog("eventboard.eventboard")
+    cog = make_cog("orbitlink.orbitlink")
     server = guild()
     group = cog.config.guild(server)
     await group.approved_origin.set("https://events.example")
@@ -58,7 +58,7 @@ async def test_legacy_token_import(make_cog):
 
 @pytest.mark.parametrize("board", [True, False])
 async def test_orbit_request_format(make_cog, board):
-    cog = make_cog("eventboard.eventboard")
+    cog = make_cog("orbitlink.orbitlink")
     origin = "https://instance.planetaryapp.cloud"
     route = origin + "/api/public/v1/workspace/123/sessions/upcoming"
     url = route + "?limit=50&page=1&category=event"
@@ -72,7 +72,7 @@ async def test_orbit_request_format(make_cog, board):
 async def test_orbit_debug_safe_errors(make_cog, monkeypatch, status):
     from unittest.mock import MagicMock
 
-    cog = make_cog("eventboard.eventboard")
+    cog = make_cog("orbitlink.orbitlink")
     ctx = SimpleNamespace(guild=guild(), send=AsyncMock())
     origin = "https://instance.planetaryapp.cloud"
     route = origin + "/api/public/v1/workspace/123/sessions/upcoming"
@@ -89,7 +89,7 @@ async def test_orbit_debug_safe_errors(make_cog, monkeypatch, status):
     session.get.return_value.__aenter__.return_value = response
     client = MagicMock()
     client.return_value.__aenter__.return_value = session
-    monkeypatch.setattr("eventboard.eventboard.aiohttp.ClientSession", client)
+    monkeypatch.setattr("orbitlink.orbitlink.aiohttp.ClientSession", client)
     await cog.eventset_debug.callback(cog, ctx)
     session.get.assert_called_once_with(route, headers={"Authorization": key}, timeout=10, allow_redirects=False)
     message = ctx.send.await_args.args[0]

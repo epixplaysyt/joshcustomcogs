@@ -1,0 +1,22 @@
+{
+    "author": [
+        "josh"
+    ],
+    "name": "OrbitLink",
+    "description": "Publishes an Orbit schedule and privately routes inactivity notices to the linked Discord accounts of Orbit line managers.",
+    "disabled": false,
+    "end_user_data_statement": "Stores the approved workspace, API key, board settings and pending review delivery records including notice ID, Discord manager and message IDs and a change fingerprint. Records are cleared when no longer pending at sync. Paused reviews retain delivery state. Notice text is sent by DM and comments are sent to Orbit, without local text storage.",
+    "min_bot_version": "3.5.0",
+    "requirements": [
+        "aiohttp"
+    ],
+    "tags": [
+        "roblox",
+        "orbit",
+        "events",
+        "notices",
+        "moderation"
+    ],
+    "short": "Publish Orbit events and review inactivity notices in Discord.",
+    "install_msg": "Load orbitlink after unloading eventboard. Existing board settings carry over. Use [p]orbitlink notices on to enable line manager DMs with a workspace API key."
+}
