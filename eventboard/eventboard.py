@@ -3,12 +3,17 @@ from redbot.core import commands, Config
 import aiohttp
 from discord.ext import tasks
 import logging
+import re
 import json
 import asyncio
 from yarl import URL
 from datetime import datetime, timezone, timedelta
 
 log = logging.getLogger("red.eventboard")
+
+
+class OrbitError(ValueError):
+    """A diagnostic safe to show in Discord."""
 
 
 class OrbitKeyModal(discord.ui.Modal, title="EventBoard API key"):
@@ -106,26 +111,78 @@ class EventBoard(commands.Cog):
             raise ValueError("Choose an HTTPS endpoint without credentials or fragments.")
         return str(parsed.origin())
 
-    async def _fetch(self, data):
-        origin = self._origin(data["api_url"])
+    def _request(self, data):
+        url = data["api_url"]
+        try:
+            origin = self._origin(url)
+        except ValueError:
+            raise OrbitError("Invalid Orbit URL. Set the HTTPS endpoint with eventset url.") from None
         if origin != data["approved_origin"]:
-            raise ValueError("The bot owner must approve the endpoint using eventset url.")
-        headers = {}
-        if data["api_token"]:
-            headers["Authorization"] = "Bearer " + data["api_token"]
-        async with aiohttp.ClientSession() as session:
-            async with session.get(data["api_url"], headers=headers, timeout=10, allow_redirects=False) as response:
-                if response.status != 200:
-                    raise ValueError(f"Orbit returned HTTP {response.status}.")
-                body = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    body.extend(chunk)
-                    if len(body) > 2 * 1024 * 1024:
-                        raise ValueError("Orbit response exceeded 2 MiB.")
-                result = json.loads(body)
+            raise OrbitError("The bot owner must approve the endpoint using eventset url.")
+        if "YOUR_ID" in url:
+            raise OrbitError("Replace YOUR_ID in eventset url with the numeric workspace ID.")
+
+        key = data["api_token"].strip()
+        if not key:
+            return url, {}, "no key"
+        if not key.isascii() or not key.isprintable() or any(c.isspace() for c in key):
+            raise OrbitError("Use eventset key to enter the key alone, without a header or spaces.")
+
+        # Orbit's board integration issues 16 random bytes encoded as hex.
+        # Its withKey middleware permits only the category filter on this route.
+        endpoint = URL(url)
+        if (re.fullmatch(r"[0-9a-fA-F]{32}", key)
+                and re.fullmatch(r"/api/public/v1/workspace/[0-9]+/sessions/upcoming/?", endpoint.path)):
+            endpoint = endpoint.with_path(endpoint.path.rstrip("/")).with_query(
+                [(k, v) for k, v in endpoint.query.items() if k == "category"]
+            )
+            return str(endpoint), {"Authorization": key}, "board key"
+        return url, {"Authorization": "Bearer " + key}, "workspace API key"
+
+    async def _fetch(self, data):
+        url, headers, mode = self._request(data)
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=headers, timeout=10, allow_redirects=False) as response:
+                    status = response.status
+                    if status != 200:
+                        if status in (401, 403):
+                            hint = "Check the workspace ID and use eventset key to save the matching key."
+                        elif 300 <= status < 400:
+                            hint = "Redirect refused. Approve the final HTTPS sessions URL with eventset url."
+                        elif status in (400, 404, 405):
+                            hint = "Check the numeric workspace ID and upcoming sessions URL."
+                        elif status == 429:
+                            hint = "Rate limited. Wait before retrying."
+                        else:
+                            hint = "Check the Orbit service."
+                        raise OrbitError(f"Orbit HTTP {status} ({mode}). {hint}")
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        body.extend(chunk)
+                        if len(body) > 2 * 1024 * 1024:
+                            raise OrbitError("Orbit response exceeded 2 MiB.")
+        except TimeoutError:
+            raise OrbitError("Orbit timed out after 10 seconds.") from None
+        except aiohttp.ClientSSLError:
+            raise OrbitError("Orbit TLS verification failed. Check the server certificate.") from None
+        except OrbitError:
+            raise
+        except (aiohttp.ClientError, ValueError):
+            raise OrbitError("Could not reach Orbit. Check the hostname and the bot's network connection.") from None
+        try:
+            result = json.loads(body)
+        except (ValueError, RecursionError):
+            raise OrbitError("Orbit returned invalid JSON. Use the API endpoint rather than the dashboard URL.") from None
         if not isinstance(result, dict) or not isinstance(result.get("sessions"), list):
-            raise ValueError("Unexpected Orbit response format.")
+            raise OrbitError("Orbit response has no sessions list. Check the upcoming sessions endpoint.")
         return result
+
+    @staticmethod
+    def _is_event(item):
+        session_type = item.get("type") if isinstance(item, dict) else None
+        return (isinstance(session_type, dict)
+                and str(session_type.get("category", "")).lower() in ("event", "events"))
 
     async def _refresh(self, guild):
         data = await self.config.guild(guild).all()
@@ -150,8 +207,8 @@ class EventBoard(commands.Cog):
             return False, "Read Message History is required to update the event board."
         try:
             sessions_data = await self._fetch(data)
-        except (ValueError, aiohttp.ClientError, TimeoutError):
-            return False, "Orbit request failed. Check owner approval, API status and credentials."
+        except OrbitError as exc:
+            return False, str(exc)
 
         upcoming_events = []
         sessions_list = sessions_data.get("sessions", [])
@@ -160,10 +217,7 @@ class EventBoard(commands.Cog):
 
         if isinstance(sessions_list, list):
             for item in sessions_list:
-                session_type = item.get("type") or {}
-                category = session_type.get("category", "")
-                
-                if category and str(category).lower() in ["event", "events"]:
+                if self._is_event(item):
                     ref_time_str = item.get("ended") or item.get("date")
                     if ref_time_str:
                         try:
@@ -370,11 +424,16 @@ class EventBoard(commands.Cog):
     @eventset.command(name="debug")
     async def eventset_debug(self, ctx):
         """Report endpoint health without exposing response data."""
-        try:
-            data = await self._fetch(await self.config.guild(ctx.guild).all())
-        except (ValueError, aiohttp.ClientError, TimeoutError):
-            return await ctx.send("Orbit request failed. Check URL approval, service status and credentials.")
-        await ctx.send(f"Orbit returned {len(data['sessions'])} sessions.")
+        group = self.config.guild(ctx.guild)
+        async with group.message_id.get_lock():
+            settings = await group.all()
+            try:
+                data = await self._fetch(settings)
+            except OrbitError as exc:
+                return await ctx.send(str(exc))
+        sessions = data["sessions"]
+        events = sum(self._is_event(item) for item in sessions)
+        await ctx.send(f"Orbit returned {len(sessions)} sessions, including {events} in the event category.")
 
 
 async def setup(bot):
