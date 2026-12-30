@@ -21,7 +21,7 @@ COGS = {
     'AdvancedMod.advmod': 'AdvancedMod', 'appreader.appreader': 'ScoreMailer',
     'autorole.roleautomation': 'RoleAutomation', 'components.compsender': 'JsonEmbeds',
     'dmutils.dmutils': 'DMUtils', 'dynaboard.dynaboard': 'InfoBoard',
-    'eventboard.eventboard': 'EventBoard', 'guesses.guesses': 'Guesses',
+    'orbitlink.orbitlink': 'OrbitLink', 'guesses.guesses': 'Guesses',
     'ltl.ltl': 'LastToLeave', 'prizelogger.prizelogger': 'PayoutTracker',
     'quotatracker.quotatracker': 'QuotaTracker', 'rblxaudit.audit_logger': 'AuditLogger',
     'reporter.reporter': 'MessageReporter', 'serverguard.serverguard': 'ServerGuard',

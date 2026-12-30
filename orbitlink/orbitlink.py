@@ -9,14 +9,12 @@ import asyncio
 from yarl import URL
 from datetime import datetime, timezone, timedelta
 
-log = logging.getLogger("red.eventboard")
+from .notices import NoticeReview, OrbitError, workspace_base
+
+log = logging.getLogger("red.orbitlink")
 
 
-class OrbitError(ValueError):
-    """A diagnostic safe to show in Discord."""
-
-
-class OrbitKeyModal(discord.ui.Modal, title="EventBoard API key"):
+class OrbitKeyModal(discord.ui.Modal, title="OrbitLink API key"):
     api_key = discord.ui.TextInput(label="Orbit API key", placeholder="Paste your API key here")
 
     def __init__(self, setup):
@@ -33,7 +31,7 @@ class OrbitKeyModal(discord.ui.Modal, title="EventBoard API key"):
         group = self.setup.cog.config.guild(interaction.guild)
         async with group.message_id.get_lock():
             if self.setup.is_finished() or await group.approved_origin() != self.setup.origin:
-                return await interaction.followup.send("Setup expired or the endpoint changed. Run eventset key again.", ephemeral=True)
+                return await interaction.followup.send("Setup expired or the endpoint changed. Run orbitlink key again.", ephemeral=True)
             # Keep the existing config field so previously saved keys still work.
             await group.api_token.set(key)
             self.setup.stop()
@@ -60,12 +58,13 @@ class OrbitKeyView(discord.ui.View):
         await interaction.response.send_modal(OrbitKeyModal(self))
 
 
-class EventBoard(commands.Cog):
-    """Fetches upcoming events from Orbit (Planetary App) and maintains an event board embed."""
+class OrbitLink(NoticeReview, commands.Cog):
+    """Publish Orbit events and route inactivity notices to line managers."""
 
     def __init__(self, bot):
         self.bot = bot
-        self.config = Config.get_conf(self, identifier=8374629104, force_registration=True)
+        # Red keys Config by both cog name and ID. Preserve the installed EventBoard data.
+        self.config = Config.get_conf(None, identifier=8374629104, cog_name="EventBoard", force_registration=True)
         
         default_guild = {
             "api_url": "https://instance.planetaryapp.cloud/api/public/v1/workspace/YOUR_ID/sessions/upcoming?limit=50&page=1",
@@ -74,12 +73,25 @@ class EventBoard(commands.Cog):
             "channel_id": None,
             "message_id": None,
             "embed_color": 0x2596be,
+            "notice_workspace": "",
+            "notice_deliveries": {},
         }
         self.config.register_guild(**default_guild)
+        self.notice_setup_lock = asyncio.Lock()
+        self.notice_views = {}
+        self.notice_status = {}
         self.update_board_loop.start()
+
+    async def cog_load(self):
+        await self.restore_notice_views()
+        self.notice_loop.start()
 
     def cog_unload(self):
         self.update_board_loop.cancel()
+        self.notice_loop.cancel()
+        for view in self.notice_views.values():
+            view.stop()
+        self.notice_views.clear()
 
     @tasks.loop(minutes=5)
     async def update_board_loop(self):
@@ -91,13 +103,13 @@ class EventBoard(commands.Cog):
                     if guild and not await self.bot.cog_disabled_in_guild(self, guild):
                         await self._run_board_update(guild)
                 except Exception as e:
-                    log.error(f"EventBoard error updating guild {guild_id}: {e}")
+                    log.error(f"OrbitLink error updating guild {guild_id}: {e}")
         except Exception as e:
-            log.error(f"EventBoard fatal loop error: {e}")
+            log.error(f"OrbitLink fatal loop error: {e}")
 
     @update_board_loop.error
     async def update_board_loop_error(self, error):
-        log.error(f"Unhandled exception in EventBoard task loop: {error}")
+        log.error(f"Unhandled exception in OrbitLink task loop: {error}")
 
     async def _run_board_update(self, guild: discord.Guild) -> tuple[bool, str]:
         """Internal helper to process the API request. Returns (success_bool, status_message)"""
@@ -116,17 +128,17 @@ class EventBoard(commands.Cog):
         try:
             origin = self._origin(url)
         except ValueError:
-            raise OrbitError("Invalid Orbit URL. Set the HTTPS endpoint with eventset url.") from None
+            raise OrbitError("Invalid Orbit URL. Set the HTTPS endpoint with orbitlink url.") from None
         if origin != data["approved_origin"]:
-            raise OrbitError("The bot owner must approve the endpoint using eventset url.")
+            raise OrbitError("The bot owner must approve the endpoint using orbitlink url.")
         if "YOUR_ID" in url:
-            raise OrbitError("Replace YOUR_ID in eventset url with the numeric workspace ID.")
+            raise OrbitError("Replace YOUR_ID in orbitlink url with the numeric workspace ID.")
 
         key = data["api_token"].strip()
         if not key:
             return url, {}, "no key"
         if not key.isascii() or not key.isprintable() or any(c.isspace() for c in key):
-            raise OrbitError("Use eventset key to enter the key alone, without a header or spaces.")
+            raise OrbitError("Use orbitlink key to enter the key alone, without a header or spaces.")
 
         # Orbit's board integration issues 16 random bytes encoded as hex.
         # Its withKey middleware permits only the category filter on this route.
@@ -147,9 +159,9 @@ class EventBoard(commands.Cog):
                     status = response.status
                     if status != 200:
                         if status in (401, 403):
-                            hint = "Check the workspace ID and use eventset key to save the matching key."
+                            hint = "Check the workspace ID and use orbitlink key to save the matching key."
                         elif 300 <= status < 400:
-                            hint = "Redirect refused. Approve the final HTTPS sessions URL with eventset url."
+                            hint = "Redirect refused. Approve the final HTTPS sessions URL with orbitlink url."
                         elif status in (400, 404, 405):
                             hint = "Check the numeric workspace ID and upcoming sessions URL."
                         elif status == 429:
@@ -191,9 +203,9 @@ class EventBoard(commands.Cog):
 
         
         if not channel_id:
-            return False, "Configuration Error: Destination channel has not been set yet via `!eventset channel`."
+            return False, "Configuration Error: Destination channel has not been set yet via `!orbitlink channel`."
         if not api_url or "YOUR_ID" in api_url:
-            return False, "Configuration Error: Please configure your active workspace URL endpoint via `!eventset url`."
+            return False, "Configuration Error: Please configure your active workspace URL endpoint via `!orbitlink url`."
             
         channel = guild.get_channel(channel_id)
         if not channel:
@@ -351,11 +363,18 @@ class EventBoard(commands.Cog):
             except Exception as e:
                 return False, f"Discord Write Error: Failed to send embed: {str(e)}"
                 
-    @commands.group(name="eventset")
+    @commands.group(name="orbitlink", aliases=["eventset"])
+    @commands.guild_only()
     @commands.admin_or_permissions(manage_guild=True)
     async def eventset(self, ctx):
-        """Configuration management tools for the Orbit automated Event Board."""
+        """Manage Orbit schedules and line manager notifications."""
         pass
+
+    @eventset.command(name="notices")
+    @commands.is_owner()
+    async def notices_command(self, ctx, action: str = "status"):
+        """Enable or disable manager DMs, check status, or sync now (on/off/status/sync)."""
+        await self.configure_notices(ctx, action.lower())
 
     @eventset.command(name="channel")
     async def eventset_channel(self, ctx, channel: discord.TextChannel):
@@ -372,13 +391,24 @@ class EventBoard(commands.Cog):
         """Approve the exact HTTPS endpoint. Changing origin removes the old token."""
         try:
             origin = self._origin(url)
+            match = re.fullmatch(r"(/api/public/v1/workspace/[1-9][0-9]*)/notices/?", URL(url).path)
+            if match:
+                url = origin + match[1] + "/sessions/upcoming"
         except ValueError:
             return await ctx.send("Provide an HTTPS URL without credentials or fragments.")
         group = self.config.guild(ctx.guild)
         async with group.message_id.get_lock(), group.all() as data:
             if data["approved_origin"] != origin:
                 data["api_token"] = ""
+            previous = workspace_base(data)
             data.update(api_url=url, approved_origin=origin)
+            changed = (data["notice_workspace"] or data["notice_deliveries"]) and previous != workspace_base(data)
+            if changed:
+                data.update(notice_workspace="", notice_deliveries={})
+                self.stop_notice_views(ctx.guild.id)
+                self.notice_status.pop(ctx.guild.id, None)
+        if changed:
+            return await ctx.send("Orbit workspace changed. Notice delivery is off. Run orbitlink notices on to enable it.")
         await ctx.send(f"Approved Orbit endpoint on {origin}.")
 
     @eventset.command(name="key", aliases=["apikey", "token"])
@@ -437,4 +467,4 @@ class EventBoard(commands.Cog):
 
 
 async def setup(bot):
-    await bot.add_cog(EventBoard(bot))
+    await bot.add_cog(OrbitLink(bot))

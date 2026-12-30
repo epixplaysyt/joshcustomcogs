@@ -263,8 +263,8 @@ async def test_swap_rechecks_authority_and_rolls_back(make_cog):
     ]
 
 
-async def test_eventboard_refuses_changed_origin(make_cog):
-    cog = make_cog("eventboard.eventboard")
+async def test_orbitlink_refuses_changed_origin(make_cog):
+    cog = make_cog("orbitlink.orbitlink")
     with pytest.raises(ValueError, match="approve"):
         await cog._fetch(
             dict(
@@ -454,8 +454,8 @@ async def test_ticket_warning_reply_cancels_schedule_but_unrelated_reply_does_no
     cog._relay_user_message.assert_awaited_once()
 
 
-async def test_eventboard_forbidden_does_not_repost(make_cog):
-    cog = make_cog("eventboard.eventboard")
+async def test_orbitlink_forbidden_does_not_repost(make_cog):
+    cog = make_cog("orbitlink.orbitlink")
     g = guild()
     forbidden = discord.Forbidden(Obj(status=403, reason="forbidden"), "denied")
     channel = Obj(
